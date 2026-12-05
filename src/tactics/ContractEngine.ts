@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { Contract, DailyContractRecord, GadgetId, TireType, WeatherMode } from '../types';
+import { WORLD_MAP } from '../world/WorldMapData';
 import { WEATHER_LABELS } from '../world/WeatherSystem';
 
 export interface ZoneMarker {
@@ -56,22 +57,16 @@ export interface ContractSnapshot {
 const TARGET_HOLD_SEC = 5.0;
 const EXTRACT_HOLD_SEC = 1.2;
 
-const CONTRACT_NODES: Array<{ x: number; z: number; district: string }> = [
-  { x: 0, z: 0, district: 'Деловой центр' },
-  { x: -160, z: -160, district: 'Северный узел' },
-  { x: 160, z: -160, district: 'Башни Майами' },
-  { x: -160, z: 160, district: 'Промзона Доков' },
-  { x: 160, z: 160, district: 'Неоновый бульвар' },
-  { x: 352, z: -90, district: 'Пляжная обочина' },
-  { x: -320, z: 0, district: 'Западная магистраль' },
-  { x: 0, z: -320, district: 'Северное шоссе' },
-  { x: 320, z: -260, district: 'Прибрежный терминал' },
-  { x: -320, z: 240, district: 'Юго-Западный порт' },
-];
+const TARGET_NODES = WORLD_MAP.contractNodes.filter(
+  (n) => n.role === 'target' || n.role === 'both',
+);
+const EXTRACT_NODES = WORLD_MAP.contractNodes.filter(
+  (n) => n.role === 'extract' || n.role === 'both',
+);
 
 const TITLES_BY_STARS: Record<1 | 2 | 3, string[]> = {
-  1: ['Курьерский перехват', 'Ночная закладка', 'Тихий рейд на сервер'],
-  2: ['Угон зашифрованного кэша', 'Штормовой транзит', 'Прорыв блокады'],
+  1: ['Береговой перехват', 'Ночная закладка', 'Тихий рейд на сервер'],
+  2: ['Прибрежный рывок', 'Штормовой транзит', 'Прорыв дамбы'],
   3: ['Чёрный протокол DMZ', 'Операция «Красный прибой»', 'Высоковольтный отрыв'],
 };
 
@@ -102,13 +97,39 @@ function hashDateKey(input: string): number {
 }
 
 const DAILY_CODENAMES = [
-  'Операция «Неоновый вектор»',
+  'Операция «Прибрежный рывок»',
   'Контракт дня: «Чёрный маяк»',
-  'Контракт дня: «Береговой прорыв»',
+  'Контракт дня: «Прорыв через залив»',
   'Контракт дня: «Грозовой курьер»',
-  'Контракт дня: «Ночной трафик»',
+  'Контракт дня: «Огни Оушен-Драйв»',
   'Контракт дня: «Красная линия»',
 ];
+
+function buildPatrolSectors(
+  targetX: number,
+  targetZ: number,
+  extractX: number,
+  extractZ: number,
+  count: number,
+  rng: () => number,
+): PatrolSector[] {
+  const sectors: PatrolSector[] = [
+    // Always include West Mainland patrol anchors matching tactical reference
+    { x: -435, z: -210, radius: 66 },
+    { x: -410, z: 135, radius: 78 },
+  ];
+  for (let p = 2; p < count; p++) {
+    const t = (p - 1) / count;
+    const sx = targetX + (extractX - targetX) * t + (rng() - 0.5) * 110;
+    const sz = targetZ + (extractZ - targetZ) * t + (rng() - 0.5) * 110;
+    sectors.push({
+      x: Math.max(-460, Math.min(430, Math.round(sx))),
+      z: Math.max(-320, Math.min(290, Math.round(sz))),
+      radius: 58 + Math.round(rng() * 24),
+    });
+  }
+  return sectors.slice(0, count);
+}
 
 /**
  * Deterministically generates today's «Контракт дня» from calendar date (YYYY-MM-DD)
@@ -121,46 +142,44 @@ export function generateDailyContract(dateKey = getTodayDateKey()): TacticalCont
   const weathers: WeatherMode[] = ['sunset', 'neon_night', 'rain'];
   const weather = pick(weathers);
   const stars: 1 | 2 | 3 = rng() > 0.45 ? 3 : 2;
-  const spawn = { x: 320, z: 255, heading: Math.PI };
+  const spawn = { ...WORLD_MAP.contractSpawn };
 
-  const targetCandidates = CONTRACT_NODES.filter(
-    (n) => Math.hypot(n.x - spawn.x, n.z - spawn.z) > 220,
+  const targetCandidates = TARGET_NODES.filter(
+    (n) => Math.hypot(n.x - spawn.x, n.z - spawn.z) > 260,
   );
-  const targetNode = pick(targetCandidates);
-  const extractCandidates = CONTRACT_NODES.filter(
-    (n) => Math.hypot(n.x - targetNode.x, n.z - targetNode.z) > 280,
+  const targetNode = pick(targetCandidates.length > 0 ? targetCandidates : TARGET_NODES);
+
+  const extractCandidates = EXTRACT_NODES.filter(
+    (n) => Math.hypot(n.x - targetNode.x, n.z - targetNode.z) > 260,
   );
-  const extractNode = pick(extractCandidates.length > 0 ? extractCandidates : CONTRACT_NODES);
+  const extractNode = pick(extractCandidates.length > 0 ? extractCandidates : EXTRACT_NODES);
 
   let recommendedTires: TireType = 'slick';
   if (weather === 'rain') {
     recommendedTires = 'wet';
-  } else if (targetNode.x > 330 || extractNode.x > 330) {
+  } else if (targetNode.offroad || extractNode.offroad) {
     recommendedTires = 'offroad';
   }
 
   const patrolCount = stars === 3 ? 4 : 3;
-  const patrolSectors: PatrolSector[] = [];
-  for (let p = 0; p < patrolCount; p++) {
-    const t = (p + 1) / (patrolCount + 1);
-    const sx = targetNode.x + (extractNode.x - targetNode.x) * t + (rng() - 0.5) * 120;
-    const sz = targetNode.z + (extractNode.z - targetNode.z) * t + (rng() - 0.5) * 120;
-    patrolSectors.push({
-      x: Math.max(-290, Math.min(290, Math.round(sx))),
-      z: Math.max(-290, Math.min(290, Math.round(sz))),
-      radius: 62 + Math.round(rng() * 24),
-    });
-  }
+  const patrolSectors = buildPatrolSectors(
+    targetNode.x,
+    targetNode.z,
+    extractNode.x,
+    extractNode.z,
+    patrolCount,
+    rng,
+  );
 
   const rewardCredits = stars === 3 ? 38000 : 28000;
-  const timeLimitSec = stars === 3 ? 102 : 114;
+  const timeLimitSec = stars === 3 ? 115 : 128;
 
   return {
     id: `daily_${dateKey}`,
     isDaily: true,
     dailyDate: dateKey,
     title: pick(DAILY_CODENAMES),
-    description: `Единый офлайн-маршрут на ${dateKey}: захватите цель в секторе «${targetNode.district}» (5 сек.) и эвакуируйтесь через «${extractNode.district}». Сравните время с друзьями!`,
+    description: `Единый офлайн-маршрут на ${dateKey}: захватите цель в секторе «${targetNode.district}» (5 сек.), прорвитесь по дамбам и эвакуируйтесь через «${extractNode.district}».`,
     district: targetNode.district,
     weather,
     difficulty: stars === 3 ? 'high' : 'medium',
@@ -174,13 +193,13 @@ export function generateDailyContract(dateKey = getTodayDateKey()): TacticalCont
     targetZone: {
       x: targetNode.x,
       z: targetNode.z,
-      radius: 15.5,
+      radius: 16.5,
       label: targetNode.district,
     },
     extractionZone: {
       x: extractNode.x,
       z: extractNode.z,
-      radius: 17.0,
+      radius: 17.5,
       label: extractNode.district,
     },
     patrolSectors,
@@ -201,7 +220,6 @@ export function generateProceduralContracts(seed = Date.now()): TacticalContract
   const pick = <T>(arr: readonly T[]): T => arr[Math.floor(rng() * arr.length)];
 
   const weathers: [WeatherMode, WeatherMode, WeatherMode] = ['sunset', 'neon_night', 'rain'];
-  // Shuffle weather assignment across the 3 contracts so all 3 atmospheres appear!
   for (let i = weathers.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
     const tmp = weathers[i];
@@ -221,7 +239,7 @@ export function generateProceduralContracts(seed = Date.now()): TacticalContract
     {
       stars: 1,
       difficulty: 'low',
-      timeLimitSec: 125,
+      timeLimitSec: 138,
       rewardCredits: 12500,
       heatLevel: 1,
       patrolCount: 2,
@@ -229,7 +247,7 @@ export function generateProceduralContracts(seed = Date.now()): TacticalContract
     {
       stars: 2,
       difficulty: 'medium',
-      timeLimitSec: 110,
+      timeLimitSec: 124,
       rewardCredits: 21000,
       heatLevel: 2,
       patrolCount: 3,
@@ -238,7 +256,7 @@ export function generateProceduralContracts(seed = Date.now()): TacticalContract
     {
       stars: 3,
       difficulty: 'high',
-      timeLimitSec: 98,
+      timeLimitSec: 112,
       rewardCredits: 34000,
       heatLevel: 3,
       patrolCount: 4,
@@ -247,32 +265,35 @@ export function generateProceduralContracts(seed = Date.now()): TacticalContract
 
   return tiers.map((tier, idx) => {
     const weather = weathers[idx];
-    const spawn = { x: 320, z: 255, heading: Math.PI };
+    const spawn =
+      idx === 0 ? { ...WORLD_MAP.freeCruiseSpawn } : { ...WORLD_MAP.contractSpawn };
 
-    // Choose target node sufficiently far from spawn
-    const targetPool = CONTRACT_NODES.filter((n) => {
+    const targetPool = TARGET_NODES.filter((n) => {
       const dist = Math.hypot(n.x - spawn.x, n.z - spawn.z);
       if (tier.forceOffroad && weather !== 'rain') {
-        return n.x > 330 || dist > 230;
+        return Boolean(n.offroad) || dist > 260;
       }
-      return dist > 210;
+      return dist > 260;
     });
     const targetNode =
       tier.forceOffroad && weather !== 'rain'
-        ? CONTRACT_NODES.find((n) => n.x > 330) ?? pick(targetPool)
-        : pick(targetPool);
+        ? TARGET_NODES.find((n) => n.offroad) ?? pick(targetPool)
+        : pick(targetPool.length > 0 ? targetPool : TARGET_NODES);
 
-    // Choose extraction node well separated from target
-    const extractPool = CONTRACT_NODES.filter(
-      (n) => Math.hypot(n.x - targetNode.x, n.z - targetNode.z) > 260,
+    // Prefer Port / Docks Island extraction when available
+    const portExtracts = EXTRACT_NODES.filter(
+      (n) => n.role === 'extract' && Math.hypot(n.x - targetNode.x, n.z - targetNode.z) > 250,
     );
-    const extractNode = pick(extractPool.length > 0 ? extractPool : CONTRACT_NODES);
+    const extractPool =
+      portExtracts.length > 0
+        ? portExtracts
+        : EXTRACT_NODES.filter((n) => Math.hypot(n.x - targetNode.x, n.z - targetNode.z) > 240);
+    const extractNode = pick(extractPool.length > 0 ? extractPool : EXTRACT_NODES);
 
-    // Recommended tires based on weather & beachfront offroad terrain
     let recommendedTires: TireType = 'slick';
     if (weather === 'rain') {
       recommendedTires = 'wet';
-    } else if (targetNode.x > 330 || extractNode.x > 330) {
+    } else if (targetNode.offroad || extractNode.offroad) {
       recommendedTires = 'offroad';
     }
 
@@ -283,25 +304,21 @@ export function generateProceduralContracts(seed = Date.now()): TacticalContract
           ? ['emp', 'smoke']
           : ['emp', 'jammer'];
 
-    // Approximate patrol sectors around target & extraction corridor
-    const patrolSectors: PatrolSector[] = [];
-    for (let p = 0; p < tier.patrolCount; p++) {
-      const t = (p + 1) / (tier.patrolCount + 1);
-      const sx = targetNode.x + (extractNode.x - targetNode.x) * t + (rng() - 0.5) * 140;
-      const sz = targetNode.z + (extractNode.z - targetNode.z) * t + (rng() - 0.5) * 140;
-      patrolSectors.push({
-        x: Math.max(-290, Math.min(290, Math.round(sx))),
-        z: Math.max(-290, Math.min(290, Math.round(sz))),
-        radius: 58 + Math.round(rng() * 28),
-      });
-    }
+    const patrolSectors = buildPatrolSectors(
+      targetNode.x,
+      targetNode.z,
+      extractNode.x,
+      extractNode.z,
+      tier.patrolCount,
+      rng,
+    );
 
     const title = pick(TITLES_BY_STARS[tier.stars]);
     const description =
       tier.stars === 1
         ? `Перехватите пакет данных в секторе «${targetNode.district}» (удержание 5 сек.) и эвакуируйтесь в точку «${extractNode.district}».`
         : tier.stars === 2
-          ? `Тактический рейд повышенного риска: скачайте данные в зоне «${targetNode.district}», оторвитесь от патрулей и уйдите через «${extractNode.district}».`
+          ? `Тактический рейд повышенного риска: скачайте данные в зоне «${targetNode.district}», уйдите через дамбы и доберитесь до «${extractNode.district}».`
           : `Экстремальный контракт DMZ: после захвата груза в «${targetNode.district}» активируются блокпосты и усиленный перехват. Вырвитесь в «${extractNode.district}».`;
 
     return {
@@ -321,13 +338,13 @@ export function generateProceduralContracts(seed = Date.now()): TacticalContract
       targetZone: {
         x: targetNode.x,
         z: targetNode.z,
-        radius: 15.5,
+        radius: 16.5,
         label: targetNode.district,
       },
       extractionZone: {
         x: extractNode.x,
         z: extractNode.z,
-        radius: 17.0,
+        radius: 17.5,
         label: extractNode.district,
       },
       patrolSectors,
@@ -350,7 +367,7 @@ export class ContractEngine {
   private failReason: ContractFailReason = 'none';
   private beaconClock = 0;
 
-  // 3D Holographic Beacons (2 draw-call groups: target beacon & extraction beacon)
+  // 3D Holographic Beacons (Magenta Target Zone + Emerald Extraction Zone)
   private readonly targetBeacon = new THREE.Group();
   private readonly targetRingMesh: THREE.Mesh;
   private readonly targetBeamMesh: THREE.Mesh;
@@ -398,14 +415,14 @@ export class ContractEngine {
       return m;
     };
 
-    // Target Beacon (Vibrant Cyan / Amber Holo Cylinder + Ground Ring)
-    const targetRingGeo = trackGeo(new THREE.RingGeometry(13.8, 15.6, 40));
+    // Target Beacon (Vibrant Magenta Holo Cylinder + Ground Ring matching Tactical Map)
+    const targetRingGeo = trackGeo(new THREE.RingGeometry(14.5, 16.6, 40));
     targetRingGeo.rotateX(-Math.PI / 2);
     const targetRingMat = trackMat(
       new THREE.MeshBasicMaterial({
-        color: 0x00f0ff,
+        color: 0xe83cff,
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.88,
         side: THREE.DoubleSide,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
@@ -414,26 +431,26 @@ export class ContractEngine {
     this.targetRingMesh = new THREE.Mesh(targetRingGeo, targetRingMat);
     this.targetRingMesh.position.y = 0.14;
 
-    const targetBeamGeo = trackGeo(new THREE.CylinderGeometry(2.6, 5.2, 130, 16, 1, true));
+    const targetBeamGeo = trackGeo(new THREE.CylinderGeometry(2.8, 5.4, 140, 16, 1, true));
     this.targetBeamMat = trackMat(
       new THREE.MeshBasicMaterial({
-        color: 0x00f0ff,
+        color: 0xe83cff,
         transparent: true,
-        opacity: 0.2,
+        opacity: 0.22,
         side: THREE.DoubleSide,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       }),
     );
     this.targetBeamMesh = new THREE.Mesh(targetBeamGeo, this.targetBeamMat);
-    this.targetBeamMesh.position.y = 65;
+    this.targetBeamMesh.position.y = 70;
 
     this.targetBeacon.add(this.targetRingMesh, this.targetBeamMesh);
     this.targetBeacon.visible = false;
     this.group.add(this.targetBeacon);
 
-    // Extraction Beacon (Vibrant Neon Emerald / Lime Evacuation Beam)
-    const extractRingGeo = trackGeo(new THREE.RingGeometry(15.2, 17.2, 40));
+    // Extraction Beacon (Vibrant Neon Emerald Evacuation Beam)
+    const extractRingGeo = trackGeo(new THREE.RingGeometry(15.5, 17.6, 40));
     extractRingGeo.rotateX(-Math.PI / 2);
     const extractRingMat = trackMat(
       new THREE.MeshBasicMaterial({
@@ -522,7 +539,6 @@ export class ContractEngine {
     this.elapsedSec += dt;
     this.timeRemainingSec = Math.max(0, this.timeRemainingSec - dt);
 
-    // Check failure conditions first (destroyed car or timeout)
     if (this.hp <= 0) {
       this.phase = 'failed';
       this.failReason = 'destroyed';
@@ -559,7 +575,6 @@ export class ContractEngine {
         }
       } else {
         this.phase = 'approach';
-        // Gentle decay if player leaves the zone early, so circling back stays fair
         this.uploadTimer = Math.max(0, this.uploadTimer - dt * 0.45);
       }
     } else if (this.phase === 'extract') {
@@ -588,7 +603,7 @@ export class ContractEngine {
     if (this.targetBeacon.visible) {
       this.targetRingMesh.scale.set(pulse, pulse, 1);
       this.targetBeamMesh.rotation.y = this.beaconClock * 0.8;
-      this.targetBeamMat.opacity = this.phase === 'uploading' ? 0.36 : 0.18;
+      this.targetBeamMat.opacity = this.phase === 'uploading' ? 0.38 : 0.2;
     }
     if (this.extractBeacon.visible) {
       this.extractRingMesh.scale.set(pulse, pulse, 1);

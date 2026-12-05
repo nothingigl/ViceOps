@@ -1,16 +1,17 @@
 import * as THREE from 'three';
 import type { GadgetSystem } from '../vehicle/Gadgets';
-import type { WorldCollider } from './CityGenerator';
+import { WORLD_MAP, type RoadSegment, type WorldCollider } from './WorldMapData';
 
-const ROAD_COORDS = [-320, -160, 0, 160, 320];
-const TRAFFIC_COUNT = 18;
-const MAX_POLICE = 5;
+const TRAFFIC_COUNT = 26;
+const MAX_POLICE = 6;
+const PATROL_POLICE_COUNT = 3;
 const MAX_ROADBLOCKS = 4;
 
 export interface RadarPoint {
   x: number;
   z: number;
   disabled?: boolean;
+  chasing?: boolean;
 }
 
 export interface TrafficStepResult {
@@ -32,7 +33,7 @@ interface TrafficAgent {
   z: number;
   axis: 'x' | 'z';
   dir: 1 | -1;
-  roadCoord: number;
+  road: RoadSegment;
   laneOffset: number;
   speed: number;
   heading: number;
@@ -41,6 +42,9 @@ interface TrafficAgent {
 
 interface PoliceAgent {
   active: boolean;
+  mode: 'patrol' | 'chase';
+  patrolRoad: RoadSegment;
+  patrolDir: 1 | -1;
   x: number;
   z: number;
   vx: number;
@@ -61,14 +65,17 @@ interface RoadblockUnit {
   active: boolean;
   x: number;
   z: number;
-  axis: 'x' | 'z'; // road direction blocked partially
-  blockOffset: number; // shifts barricade to one side, leaving a clean bypass lane on the other!
+  axis: 'x' | 'z';
+  blockOffset: number;
   halfW: number;
   halfD: number;
   hitCooldown: number;
   group: THREE.Group;
   beaconMat: THREE.MeshBasicMaterial;
 }
+
+const TRAFFIC_ROADS = WORLD_MAP.roads.filter((r) => r.hasTraffic);
+const PATROL_ROADS = WORLD_MAP.roads.filter((r) => r.hasPatrol);
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -78,6 +85,17 @@ function wrapAngle(a: number): number {
   while (a > Math.PI) a -= Math.PI * 2;
   while (a < -Math.PI) a += Math.PI * 2;
   return a;
+}
+
+function laneOffsetFor(axis: 'x' | 'z', dir: 1 | -1): number {
+  // Right-hand lane offset (heading: z+ -> 0, z- -> PI, x+ -> PI/2, x- -> -PI/2)
+  if (axis === 'z') return dir === 1 ? -4.4 : 4.4;
+  return dir === 1 ? 4.4 : -4.4;
+}
+
+function headingFor(axis: 'x' | 'z', dir: 1 | -1): number {
+  if (axis === 'z') return dir === 1 ? 0 : Math.PI;
+  return dir === 1 ? Math.PI / 2 : -Math.PI / 2;
 }
 
 function createGlowTexture(): THREE.CanvasTexture {
@@ -148,18 +166,18 @@ export class TrafficAndPoliceSystem {
       return t;
     };
 
-    // 1. Civilian Traffic (4 InstancedMeshes total for all 18 cars!)
+    // 1. Civilian Traffic (4 InstancedMeshes total for all 26 cars)
     const civBodyGeo = trackGeo(new THREE.BoxGeometry(1.92, 0.62, 4.15));
     const civBodyMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.35, metalness: 0.55 }),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.32, metalness: 0.58 }),
     );
     const civCabinGeo = trackGeo(new THREE.BoxGeometry(1.6, 0.48, 2.05));
     const civCabinMat = trackMat(
       new THREE.MeshStandardMaterial({ color: 0x0b101d, roughness: 0.14, metalness: 0.85 }),
     );
     const civLightGeo = trackGeo(new THREE.BoxGeometry(1.62, 0.14, 0.08));
-    const civHeadMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xfff3d4 }));
-    const civTailMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xff2b55 }));
+    const civHeadMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xfff5d8 }));
+    const civTailMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xff244c }));
 
     this.trafficBodyInst = new THREE.InstancedMesh(civBodyGeo, civBodyMat, TRAFFIC_COUNT);
     this.trafficCabinInst = new THREE.InstancedMesh(civCabinGeo, civCabinMat, TRAFFIC_COUNT);
@@ -186,13 +204,13 @@ export class TrafficAndPoliceSystem {
     const polHoodGeo = trackGeo(new THREE.BoxGeometry(1.94, 0.14, 1.55));
     const polCabinGeo = trackGeo(new THREE.BoxGeometry(1.66, 0.46, 1.9));
     const polBarGeo = trackGeo(new THREE.BoxGeometry(0.68, 0.14, 0.24));
-    const polGlowGeo = trackGeo(new THREE.PlaneGeometry(5.5, 5.5));
+    const polGlowGeo = trackGeo(new THREE.PlaneGeometry(6.5, 6.5));
     polGlowGeo.rotateX(-Math.PI / 2);
     const empRingGeo = trackGeo(new THREE.TorusGeometry(2.6, 0.08, 6, 24));
     empRingGeo.rotateX(Math.PI / 2);
 
     const polBodyMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x0c1324, roughness: 0.26, metalness: 0.72 }),
+      new THREE.MeshStandardMaterial({ color: 0x0c1324, roughness: 0.24, metalness: 0.72 }),
     );
     const polWhiteMat = trackMat(
       new THREE.MeshStandardMaterial({ color: 0xdce8f8, roughness: 0.3, metalness: 0.35 }),
@@ -206,6 +224,7 @@ export class TrafficAndPoliceSystem {
     );
     const glowTex = trackTex(createGlowTexture());
 
+    const defaultRoad = PATROL_ROADS[0] ?? WORLD_MAP.roads[0];
     for (let i = 0; i < MAX_POLICE; i++) {
       const pGroup = new THREE.Group();
       const body = new THREE.Mesh(polBodyGeo, polBodyMat);
@@ -241,7 +260,7 @@ export class TrafficAndPoliceSystem {
           color: 0x00b4ff,
           map: glowTex,
           transparent: true,
-          opacity: 0.45,
+          opacity: 0.5,
           blending: THREE.AdditiveBlending,
           depthWrite: false,
         }),
@@ -260,6 +279,9 @@ export class TrafficAndPoliceSystem {
 
       this.police.push({
         active: false,
+        mode: 'patrol',
+        patrolRoad: defaultRoad,
+        patrolDir: 1,
         x: 0,
         z: 0,
         vx: 0,
@@ -277,7 +299,7 @@ export class TrafficAndPoliceSystem {
       });
     }
 
-    // 3. Pooled Bypassable Police Roadblocks (occupy ~55% of road width, always leaving open bypass lane)
+    // 3. Pooled Bypassable Police Roadblocks
     const barrierGeo = trackGeo(new THREE.BoxGeometry(8.4, 1.05, 1.15));
     const barrierMat = trackMat(
       new THREE.MeshStandardMaterial({ color: 0x22293a, roughness: 0.5, metalness: 0.55 }),
@@ -310,7 +332,7 @@ export class TrafficAndPoliceSystem {
         x: 0,
         z: 0,
         axis: 'z',
-        blockOffset: 3.4,
+        blockOffset: 4.5,
         halfW: 4.3,
         halfD: 0.9,
         hitCooldown: 0,
@@ -319,51 +341,95 @@ export class TrafficAndPoliceSystem {
       });
     }
 
-    this.initTraffic();
+    this.resetAll();
   }
 
   public initTraffic(): void {
     this.traffic.length = 0;
+    const spawn = WORLD_MAP.freeCruiseSpawn;
+
     for (let i = 0; i < TRAFFIC_COUNT; i++) {
-      const axis: 'x' | 'z' = i % 2 === 0 ? 'z' : 'x';
-      const roadCoord = ROAD_COORDS[i % ROAD_COORDS.length];
-      const dir: 1 | -1 = i % 4 < 2 ? 1 : -1;
-      const laneOffset = dir === 1 ? -4.2 : 4.2;
-      const along = -280 + ((i * 83) % 560);
-      const x = axis === 'z' ? roadCoord + laneOffset : along;
-      const z = axis === 'z' ? along : roadCoord + laneOffset;
-      const heading =
-        axis === 'z' ? (dir === 1 ? 0 : Math.PI) : dir === 1 ? Math.PI / 2 : -Math.PI / 2;
+      const road = TRAFFIC_ROADS[i % TRAFFIC_ROADS.length];
+      const dir: 1 | -1 = i % 2 === 0 ? 1 : -1;
+      const laneOffset = laneOffsetFor(road.axis, dir);
+      const span = Math.max(40, road.maxAlong - road.minAlong - 36);
+      let along = road.minAlong + 18 + (((i * 137) % Math.floor(span)));
+
+      let x = road.axis === 'z' ? road.fixedCoord + laneOffset : along;
+      let z = road.axis === 'z' ? along : road.fixedCoord + laneOffset;
+      if (Math.hypot(x - spawn.x, z - spawn.z) < 42) {
+        along = road.minAlong + 18 + (((along - road.minAlong + span * 0.45) % span));
+        x = road.axis === 'z' ? road.fixedCoord + laneOffset : along;
+        z = road.axis === 'z' ? along : road.fixedCoord + laneOffset;
+      }
 
       this.traffic.push({
         x,
         z,
-        axis,
+        axis: road.axis,
         dir,
-        roadCoord,
+        road,
         laneOffset,
-        speed: 13 + (i % 5) * 1.9,
-        heading,
+        speed: 13.5 + (i % 5) * 2.1,
+        heading: headingFor(road.axis, dir),
         hitCooldown: 0,
       });
     }
     this.syncTrafficVisuals();
   }
 
+  private initPatrolCruisers(): void {
+    const centralCauseway =
+      WORLD_MAP.roads.find((r) => r.id === 'central_causeway') ?? PATROL_ROADS[0];
+    const westPatrol =
+      WORLD_MAP.roads.find((r) => r.id === 'west_mid') ?? PATROL_ROADS[1] ?? centralCauseway;
+    const oceanDrive =
+      WORLD_MAP.roads.find((r) => r.id === 'ocean_drive') ?? PATROL_ROADS[2] ?? centralCauseway;
+
+    const presets: Array<{ road: RoadSegment; along: number; dir: 1 | -1 }> = [
+      // Visible ahead on Central Causeway when spawning in Free Cruise!
+      { road: centralCauseway, along: 68, dir: -1 },
+      { road: westPatrol, along: 90, dir: 1 },
+      { road: oceanDrive, along: -80, dir: -1 },
+    ];
+
+    for (let i = 0; i < this.police.length; i++) {
+      const p = this.police[i];
+      p.disabledTimer = 0;
+      p.confusedTimer = 0;
+      p.hitCooldown = 0;
+
+      if (i < PATROL_POLICE_COUNT) {
+        const cfg = presets[i];
+        const lane = laneOffsetFor(cfg.road.axis, cfg.dir);
+        p.active = true;
+        p.mode = 'patrol';
+        p.patrolRoad = cfg.road;
+        p.patrolDir = cfg.dir;
+        p.x = cfg.road.axis === 'z' ? cfg.road.fixedCoord + lane : cfg.along;
+        p.z = cfg.road.axis === 'z' ? cfg.along : cfg.road.fixedCoord + lane;
+        p.heading = headingFor(cfg.road.axis, cfg.dir);
+        p.vx = Math.sin(p.heading) * 16;
+        p.vz = Math.cos(p.heading) * 16;
+        p.group.visible = true;
+      } else {
+        p.active = false;
+        p.mode = 'patrol';
+        p.group.visible = false;
+      }
+    }
+  }
+
   public resetAll(): void {
     this.wantedActive = false;
     this.heatValue = 0;
-    for (let i = 0; i < this.police.length; i++) {
-      this.police[i].active = false;
-      this.police[i].disabledTimer = 0;
-      this.police[i].confusedTimer = 0;
-      this.police[i].group.visible = false;
-    }
     for (let i = 0; i < this.roadblocks.length; i++) {
       this.roadblocks[i].active = false;
       this.roadblocks[i].group.visible = false;
     }
     this.initTraffic();
+    this.initPatrolCruisers();
+    this.syncVisuals();
   }
 
   public activateWanted(
@@ -376,9 +442,14 @@ export class TrafficAndPoliceSystem {
     this.wantedActive = true;
     this.heatValue = clamp(initialStars, 1, 3);
     const targetCount = this.desiredPoliceCount();
-    for (let i = 0; i < targetCount; i++) {
-      if (!this.police[i].active) {
-        this.spawnPoliceNear(this.police[i], playerX, playerZ, i);
+
+    for (let i = 0; i < this.police.length; i++) {
+      if (i < targetCount) {
+        if (this.police[i].active) {
+          this.police[i].mode = 'chase';
+        } else {
+          this.spawnPoliceNear(this.police[i], playerX, playerZ, i);
+        }
       }
     }
     this.deployRoadblocks(playerX, playerZ, extractX, extractZ);
@@ -393,7 +464,12 @@ export class TrafficAndPoliceSystem {
     for (let i = 0; i < this.police.length; i++) {
       const p = this.police[i];
       if (!p.active) continue;
-      this.policeRadarPoints.push({ x: p.x, z: p.z, disabled: p.disabledTimer > 0 });
+      this.policeRadarPoints.push({
+        x: p.x,
+        z: p.z,
+        disabled: p.disabledTimer > 0,
+        chasing: p.mode === 'chase',
+      });
     }
     return this.policeRadarPoints;
   }
@@ -430,26 +506,31 @@ export class TrafficAndPoliceSystem {
 
     this.flashClock += dt;
 
-    // 1. Update Civilian Traffic along lanes
+    // 1. Update Civilian Traffic along WORLD_MAP corridors & causeways
     for (let i = 0; i < this.traffic.length; i++) {
       const t = this.traffic[i];
       if (t.hitCooldown > 0) t.hitCooldown = Math.max(0, t.hitCooldown - dt);
 
+      const minEnd = t.road.minAlong + 14;
+      const maxEnd = t.road.maxAlong - 14;
+
       if (t.axis === 'z') {
         t.z += t.dir * t.speed * dt;
-        if (t.z > 325 || t.z < -325) {
-          t.dir = t.z > 325 ? -1 : 1;
-          t.laneOffset = t.dir === 1 ? -4.2 : 4.2;
-          t.x = t.roadCoord + t.laneOffset;
-          t.heading = t.dir === 1 ? 0 : Math.PI;
+        if (t.z > maxEnd || t.z < minEnd) {
+          t.dir = t.z > maxEnd ? -1 : 1;
+          t.z = clamp(t.z, minEnd, maxEnd);
+          t.laneOffset = laneOffsetFor('z', t.dir);
+          t.x = t.road.fixedCoord + t.laneOffset;
+          t.heading = headingFor('z', t.dir);
         }
       } else {
         t.x += t.dir * t.speed * dt;
-        if (t.x > 325 || t.x < -325) {
-          t.dir = t.x > 325 ? -1 : 1;
-          t.laneOffset = t.dir === 1 ? -4.2 : 4.2;
-          t.z = t.roadCoord + t.laneOffset;
-          t.heading = t.dir === 1 ? Math.PI / 2 : -Math.PI / 2;
+        if (t.x > maxEnd || t.x < minEnd) {
+          t.dir = t.x > maxEnd ? -1 : 1;
+          t.x = clamp(t.x, minEnd, maxEnd);
+          t.laneOffset = laneOffsetFor('x', t.dir);
+          t.z = t.road.fixedCoord + t.laneOffset;
+          t.heading = headingFor('x', t.dir);
         }
       }
 
@@ -482,7 +563,7 @@ export class TrafficAndPoliceSystem {
       }
     }
 
-    // 2. Consume EMP Blast & affect police units
+    // 2. Consume EMP Blast & affect active police units
     const emp = gadgets.consumeEmpBlast();
     if (emp) {
       for (let i = 0; i < this.police.length; i++) {
@@ -496,46 +577,75 @@ export class TrafficAndPoliceSystem {
       }
     }
 
-    // 3. Wanted Heat escalation & Police Chase AI
+    // 3. Wanted Heat escalation + Active Police (both ambient patrolling & pursuit interceptors)
     if (this.wantedActive) {
       const heatRate = 0.045 * gadgets.getHeatRateMultiplier();
       this.heatValue = clamp(this.heatValue + heatRate * dt, 1, 3);
 
       const desired = this.desiredPoliceCount();
-      let activeCount = 0;
+      let activeChaseCount = 0;
       for (let i = 0; i < this.police.length; i++) {
-        if (this.police[i].active) activeCount++;
+        if (this.police[i].active) {
+          this.police[i].mode = 'chase';
+          activeChaseCount++;
+        }
       }
-      if (activeCount < desired) {
-        for (let i = 0; i < this.police.length && activeCount < desired; i++) {
+      if (activeChaseCount < desired) {
+        for (let i = 0; i < this.police.length && activeChaseCount < desired; i++) {
           if (!this.police[i].active) {
             this.spawnPoliceNear(this.police[i], playerX, playerZ, i);
-            activeCount++;
+            activeChaseCount++;
           }
         }
       }
+    }
 
-      const sightScale = gadgets.getStealthDetectionMultiplier();
-      let nearestActiveDist = Infinity;
+    const sightScale = gadgets.getStealthDetectionMultiplier();
+    let nearestChaserDist = Infinity;
 
-      for (let i = 0; i < this.police.length; i++) {
-        const p = this.police[i];
-        if (!p.active) continue;
+    for (let i = 0; i < this.police.length; i++) {
+      const p = this.police[i];
+      if (!p.active) continue;
 
-        if (p.hitCooldown > 0) p.hitCooldown = Math.max(0, p.hitCooldown - dt);
+      if (p.hitCooldown > 0) p.hitCooldown = Math.max(0, p.hitCooldown - dt);
 
-        if (p.disabledTimer > 0) {
-          // Disabled by EMP: coast to a halt!
-          p.disabledTimer = Math.max(0, p.disabledTimer - dt);
-          p.vx *= Math.exp(-3.4 * dt);
-          p.vz *= Math.exp(-3.4 * dt);
-          p.x += p.vx * dt;
-          p.z += p.vz * dt;
-          this.resolveAgentBlocks(p, colliders);
-          continue;
+      if (p.disabledTimer > 0) {
+        p.disabledTimer = Math.max(0, p.disabledTimer - dt);
+        p.vx *= Math.exp(-3.4 * dt);
+        p.vz *= Math.exp(-3.4 * dt);
+        p.x += p.vx * dt;
+        p.z += p.vz * dt;
+        this.resolveAgentBlocks(p, colliders);
+        continue;
+      }
+
+      if (p.mode === 'patrol') {
+        const r = p.patrolRoad;
+        const minEnd = r.minAlong + 16;
+        const maxEnd = r.maxAlong - 16;
+        const patrolSpeed = 16.5;
+        const lane = laneOffsetFor(r.axis, p.patrolDir);
+
+        if (r.axis === 'z') {
+          p.z += p.patrolDir * patrolSpeed * dt;
+          if (p.z > maxEnd || p.z < minEnd) {
+            p.patrolDir = p.patrolDir > 0 ? -1 : 1;
+            p.z = clamp(p.z, minEnd, maxEnd);
+          }
+          p.x += (r.fixedCoord + lane - p.x) * clamp(dt * 4, 0, 1);
+        } else {
+          p.x += p.patrolDir * patrolSpeed * dt;
+          if (p.x > maxEnd || p.x < minEnd) {
+            p.patrolDir = p.patrolDir > 0 ? -1 : 1;
+            p.x = clamp(p.x, minEnd, maxEnd);
+          }
+          p.z += (r.fixedCoord + lane - p.z) * clamp(dt * 4, 0, 1);
         }
-
-        // Check smoke cloud blind/confusion
+        p.heading = headingFor(r.axis, p.patrolDir);
+        p.vx = Math.sin(p.heading) * patrolSpeed;
+        p.vz = Math.cos(p.heading) * patrolSpeed;
+      } else {
+        // Active Chase AI
         const inSmoke = gadgets.isPointInSmoke(p.x, p.z);
         const midX = (p.x + playerX) * 0.5;
         const midZ = (p.z + playerZ) * 0.5;
@@ -544,42 +654,37 @@ export class TrafficAndPoliceSystem {
           p.confusedTimer = 3.4;
           out.smokeEscapedCount += 1;
         }
-
         if (p.confusedTimer > 0) {
           p.confusedTimer = Math.max(0, p.confusedTimer - dt);
         }
 
         const distToPlayer = Math.hypot(playerX - p.x, playerZ - p.z);
-        if (distToPlayer < nearestActiveDist) nearestActiveDist = distToPlayer;
+        if (distToPlayer < nearestChaserDist) nearestChaserDist = distToPlayer;
 
-        // Respawn overly distant cruiser ahead on an avenue to keep pursuit tense
-        if (distToPlayer > 240 && !gadgets.isJammerPulseActive()) {
+        if (distToPlayer > 280 && !gadgets.isJammerPulseActive()) {
           this.spawnPoliceNear(p, playerX, playerZ, i);
           continue;
         }
 
-        // Compute intercept target (lead + flank cut-off offset)
         let targetX = playerX;
         let targetZ = playerZ;
-        let targetSpeed = 32 + this.getWantedStars() * 5.2;
+        let targetSpeed = 33 + this.getWantedStars() * 5.2;
 
         if (p.confusedTimer > 0 || (gadgets.isJammerPulseActive() && distToPlayer > 42)) {
-          // Lost lock: slow down and veer slightly off course
           const wanderAngle = p.heading + p.flankSide * 0.75;
           targetX = p.x + Math.sin(wanderAngle) * 28;
           targetZ = p.z + Math.cos(wanderAngle) * 28;
           targetSpeed = 14;
-        } else if (distToPlayer < 170 * sightScale) {
+        } else if (distToPlayer < 185 * sightScale) {
           const lead = clamp(distToPlayer / 45, 0.2, 1.35);
-          const flankDist = distToPlayer > 14 ? 5.5 * p.flankSide : 0;
+          const flankDist = distToPlayer > 14 ? 5.2 * p.flankSide : 0;
           const pHeading = Math.atan2(playerVx, playerVz);
           targetX = playerX + playerVx * lead + Math.cos(pHeading) * flankDist;
           targetZ = playerZ + playerVz * lead - Math.sin(pHeading) * flankDist;
         } else {
-          targetSpeed = 20;
+          targetSpeed = 21;
         }
 
-        // Steer smoothly toward target + obstacle avoidance around city blocks
         let desiredAngle = Math.atan2(targetX - p.x, targetZ - p.z);
         const lookX = p.x + Math.sin(p.heading) * 14;
         const lookZ = p.z + Math.cos(p.heading) * 14;
@@ -596,7 +701,7 @@ export class TrafficAndPoliceSystem {
         }
 
         const diff = wrapAngle(desiredAngle - p.heading);
-        const turnRate = 3.1;
+        const turnRate = 3.2;
         p.heading += clamp(diff, -turnRate * dt, turnRate * dt);
 
         const fwdX = Math.sin(p.heading);
@@ -608,44 +713,43 @@ export class TrafficAndPoliceSystem {
         p.vz = fwdZ * nextSpeed;
         p.x += p.vx * dt;
         p.z += p.vz * dt;
-
         this.resolveAgentBlocks(p, colliders);
+      }
 
-        // Police ramming collision vs player
-        const dx = playerX - p.x;
-        const dz = playerZ - p.z;
-        const distSq = dx * dx + dz * dz;
-        const minDist = 3.4;
-        if (distSq < minDist * minDist && distSq > 0.0001) {
-          const dist = Math.sqrt(distSq);
-          const nx = dx / dist;
-          const nz = dz / dist;
-          const pen = minDist - dist;
-          out.pushX += nx * pen * 0.65;
-          out.pushZ += nz * pen * 0.65;
-          p.x -= nx * pen * 0.4;
-          p.z -= nz * pen * 0.4;
+      // Police vs Player ramming / collision
+      const dx = playerX - p.x;
+      const dz = playerZ - p.z;
+      const distSq = dx * dx + dz * dz;
+      const minDist = 3.4;
+      if (distSq < minDist * minDist && distSq > 0.0001) {
+        const dist = Math.sqrt(distSq);
+        const nx = dx / dist;
+        const nz = dz / dist;
+        const pen = minDist - dist;
+        out.pushX += nx * pen * 0.65;
+        out.pushZ += nz * pen * 0.65;
+        p.x -= nx * pen * 0.4;
+        p.z -= nz * pen * 0.4;
 
-          const relVx = playerVx - p.vx;
-          const relVz = playerVz - p.vz;
-          const approach = -(relVx * nx + relVz * nz);
-          if (p.hitCooldown <= 0) {
-            p.hitCooldown = 0.55;
-            const impactSpeed = Math.max(8, approach);
-            const strength = clamp(impactSpeed / 24, 0.25, 1);
-            out.impulseX += nx * impactSpeed * 0.72;
-            out.impulseZ += nz * impactSpeed * 0.72;
-            out.impactStrength = Math.max(out.impactStrength, strength);
-            out.playerDamage += 9 + strength * 15;
-            p.vx *= 0.65;
-            p.vz *= 0.65;
-          }
+        const relVx = playerVx - p.vx;
+        const relVz = playerVz - p.vz;
+        const approach = -(relVx * nx + relVz * nz);
+        if (p.hitCooldown <= 0) {
+          p.hitCooldown = 0.55;
+          const impactSpeed = Math.max(8, approach);
+          const strength = clamp(impactSpeed / 24, 0.25, 1);
+          out.impulseX += nx * impactSpeed * 0.72;
+          out.impulseZ += nz * impactSpeed * 0.72;
+          out.impactStrength = Math.max(out.impactStrength, strength);
+          out.playerDamage += (p.mode === 'chase' ? 9 : 6) + strength * 15;
+          p.vx *= 0.65;
+          p.vz *= 0.65;
         }
       }
+    }
 
-      if (nearestActiveDist < 120) {
-        out.sirenProximity = clamp(1 - nearestActiveDist / 120, 0, 1);
-      }
+    if (this.wantedActive && nearestChaserDist < 130) {
+      out.sirenProximity = clamp(1 - nearestChaserDist / 130, 0, 1);
     }
 
     // 4. Bypassable Roadblock collisions
@@ -707,11 +811,11 @@ export class TrafficAndPoliceSystem {
         p.blueBarMat.color.setHex(0x283244);
         p.glowMat.opacity = 0.08;
       } else {
-        const alt = (i % 2 === 0 ? flashToggle : !flashToggle);
+        const alt = i % 2 === 0 ? flashToggle : !flashToggle;
         p.redBarMat.color.setHex(alt ? 0xff1e56 : 0x3b0d1b);
         p.blueBarMat.color.setHex(alt ? 0x0b2540 : 0x00c8ff);
         p.glowMat.color.setHex(alt ? 0xff1e56 : 0x00c8ff);
-        p.glowMat.opacity = 0.52;
+        p.glowMat.opacity = 0.54;
       }
     }
 
@@ -755,31 +859,41 @@ export class TrafficAndPoliceSystem {
 
   private desiredPoliceCount(): number {
     const stars = this.getWantedStars();
-    if (stars <= 0) return 0;
-    if (stars === 1) return 2;
+    if (stars <= 0) return PATROL_POLICE_COUNT;
+    if (stars === 1) return 3;
     if (stars === 2) return 4;
     return MAX_POLICE;
   }
 
   private spawnPoliceNear(p: PoliceAgent, playerX: number, playerZ: number, index: number): void {
-    // Pick nearest road coordinate at a safe chase offset (70..115m away on an open avenue)
-    const nearestRoadX = ROAD_COORDS.reduce((best, r) =>
-      Math.abs(r - playerX) < Math.abs(best - playerX) ? r : best,
-    );
-    const nearestRoadZ = ROAD_COORDS.reduce((best, r) =>
-      Math.abs(r - playerZ) < Math.abs(best - playerZ) ? r : best,
-    );
-
-    const useVertical = index % 2 === 0;
-    const offset = (index % 4 < 2 ? 1 : -1) * (78 + index * 14);
-    if (useVertical) {
-      p.x = nearestRoadX + (index % 2 === 0 ? 4 : -4);
-      p.z = clamp(playerZ + offset, -310, 310);
-    } else {
-      p.x = clamp(playerX + offset, -310, 310);
-      p.z = nearestRoadZ + (index % 2 === 0 ? 4 : -4);
+    // Choose a valid WORLD_MAP road segment near the player so cruisers never spawn inside water or blocks
+    let bestRoad = WORLD_MAP.roads[0];
+    let bestDist = Infinity;
+    for (let r = 0; r < WORLD_MAP.roads.length; r++) {
+      const seg = WORLD_MAP.roads[r];
+      const d =
+        seg.axis === 'z'
+          ? Math.hypot(playerX - seg.fixedCoord, playerZ - clamp(playerZ, seg.minAlong, seg.maxAlong))
+          : Math.hypot(playerZ - seg.fixedCoord, playerX - clamp(playerX, seg.minAlong, seg.maxAlong));
+      const bias = (r + index) % 3 === 0 ? 18 : 0;
+      if (d + bias < bestDist) {
+        bestDist = d + bias;
+        bestRoad = seg;
+      }
     }
 
+    const offset = (index % 2 === 0 ? 1 : -1) * (82 + index * 14);
+    const lane = (index % 2 === 0 ? 1 : -1) * 4.2;
+    if (bestRoad.axis === 'z') {
+      p.x = bestRoad.fixedCoord + lane;
+      p.z = clamp(playerZ + offset, bestRoad.minAlong + 14, bestRoad.maxAlong - 14);
+    } else {
+      p.x = clamp(playerX + offset, bestRoad.minAlong + 14, bestRoad.maxAlong - 14);
+      p.z = bestRoad.fixedCoord + lane;
+    }
+
+    p.mode = 'chase';
+    p.patrolRoad = bestRoad;
     p.heading = Math.atan2(playerX - p.x, playerZ - p.z);
     p.vx = Math.sin(p.heading) * 18;
     p.vz = Math.cos(p.heading) * 18;
@@ -796,20 +910,7 @@ export class TrafficAndPoliceSystem {
     extractX: number,
     extractZ: number,
   ): void {
-    // Candidate avenue chokepoints near intersections between city center & extraction
-    const candidates: Array<{ x: number; z: number; axis: 'x' | 'z'; side: number }> = [
-      { x: 0, z: -136, axis: 'z', side: 4.5 },
-      { x: 0, z: 136, axis: 'z', side: -4.5 },
-      { x: 160, z: -24, axis: 'z', side: 4.5 },
-      { x: -160, z: 24, axis: 'z', side: -4.5 },
-      { x: -24, z: 160, axis: 'x', side: 4.5 },
-      { x: 24, z: -160, axis: 'x', side: -4.5 },
-      { x: 320, z: 24, axis: 'z', side: -4.5 },
-      { x: -320, z: -24, axis: 'z', side: 4.5 },
-    ];
-
-    // Prefer roadblocks closer to the corridor toward extraction, but never right on top of player/extract
-    const filtered = candidates
+    const filtered = WORLD_MAP.roadblockSpots
       .filter(
         (c) =>
           Math.hypot(c.x - playerX, c.z - playerZ) > 55 &&
@@ -867,8 +968,9 @@ export class TrafficAndPoliceSystem {
 
   private resolveAgentBlocks(p: PoliceAgent, colliders: readonly WorldCollider[]): void {
     const r = 1.75;
-    p.x = clamp(p.x, -334, 372);
-    p.z = clamp(p.z, -334, 372);
+    const wb = WORLD_MAP.worldBounds;
+    p.x = clamp(p.x, wb.minX + r, wb.maxX - r);
+    p.z = clamp(p.z, wb.minZ + r, wb.maxZ - r);
 
     for (let i = 0; i < colliders.length; i++) {
       const box = colliders[i];

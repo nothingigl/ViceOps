@@ -46,6 +46,12 @@ export interface CarTelemetry {
   isHandbrake: boolean;
   isDrifting: boolean;
   driftAngleDeg: number;
+  /** 1..5 live NFS Heat drift multiplier */
+  driftMultiplier: number;
+  /** Current live drift chain points */
+  driftPoints: number;
+  /** 0..1 remaining chain grace window */
+  driftChainRatio: number;
   /** 0..1 tire slip intensity for audio & visual feedback */
   slipIntensity: number;
   /** 0..1 turbo boost charge */
@@ -54,6 +60,13 @@ export interface CarTelemetry {
   blowOffTrigger: number;
   /** Momentary impact strength (0..1) from wall collision */
   impactImpulse: number;
+  /** True while smoothly sliding along a guardrail or building curb */
+  isWallScraping: boolean;
+  wallScrapeIntensity: number;
+  wallContactX: number;
+  wallContactZ: number;
+  wallNormalX: number;
+  wallNormalZ: number;
   /** Current driving surface for tire feedback */
   surface: SurfaceType;
   /** Current structural durability rating derived from class + armor */
@@ -66,6 +79,7 @@ export interface CarTelemetry {
 }
 
 const IDLE_RPM = 950;
+const DRIFT_GRACE_MAX_SEC = 1.65;
 
 /** 5-speed sport gearbox ratios scaled dynamically by finalDrive (Short / Balanced / Long) */
 const GEAR_RATIOS = [
@@ -93,6 +107,13 @@ function lerpAngle(a: number, b: number, t: number): number {
   let diff = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
   if (diff < -Math.PI) diff += Math.PI * 2;
   return a + diff * t;
+}
+
+function wrapAngle(a: number): number {
+  let r = a;
+  while (r > Math.PI) r -= Math.PI * 2;
+  while (r < -Math.PI) r += Math.PI * 2;
+  return r;
 }
 
 /** Smooth normalized torque curve peaking in mid-high RPM band */
@@ -131,16 +152,28 @@ export class CarPhysics {
   private blowOffTrigger = 0;
   private impactImpulse = 0;
 
-  // Telemetry helpers
+  // NFS Heat drift & guardrail scraping states
+  private driftEngage = 0;
   private isDrifting = false;
   private driftAngleDeg = 0;
+  private driftDuration = 0;
+  private driftGraceTimer = 0;
+  private driftMultiplier = 1;
+  private driftPoints = 0;
   private slipIntensity = 0;
+
+  private isWallScraping = false;
+  private wallScrapeIntensity = 0;
+  private wallContactX = 0;
+  private wallContactZ = 0;
+  private wallNormalX = 0;
+  private wallNormalZ = 1;
+
   private lastThrottle = 0;
   private lastBrake = 0;
   private lastHandbrake = false;
   private currentSurface: SurfaceType = 'asphalt';
 
-  // Previous state for smooth render interpolation
   private prev: CarTransformSnapshot = {
     x: 0,
     z: 0,
@@ -176,10 +209,19 @@ export class CarPhysics {
     isHandbrake: false,
     isDrifting: false,
     driftAngleDeg: 0,
+    driftMultiplier: 1,
+    driftPoints: 0,
+    driftChainRatio: 0,
     slipIntensity: 0,
     turboBoost: 0,
     blowOffTrigger: 0,
     impactImpulse: 0,
+    isWallScraping: false,
+    wallScrapeIntensity: 0,
+    wallContactX: 0,
+    wallContactZ: 0,
+    wallNormalX: 0,
+    wallNormalZ: 1,
     surface: 'asphalt',
     maxDurability: 100,
     massKg: 1260,
@@ -240,9 +282,16 @@ export class CarPhysics {
     this.turboBoost = 0;
     this.blowOffTrigger = 0;
     this.impactImpulse = 0;
+    this.driftEngage = 0;
     this.isDrifting = false;
     this.driftAngleDeg = 0;
+    this.driftDuration = 0;
+    this.driftGraceTimer = 0;
+    this.driftMultiplier = 1;
+    this.driftPoints = 0;
     this.slipIntensity = 0;
+    this.isWallScraping = false;
+    this.wallScrapeIntensity = 0;
     this.currentSurface = 'asphalt';
 
     this.capturePrev();
@@ -305,6 +354,8 @@ export class CarPhysics {
     this.capturePrev();
     this.blowOffTrigger = 0;
     this.impactImpulse = 0;
+    this.isWallScraping = false;
+    this.wallScrapeIntensity = 0;
     this.currentSurface = surface;
 
     const d = this.derived;
@@ -374,13 +425,42 @@ export class CarPhysics {
       effectiveBrake = brake;
     }
 
-    // Speed-sensitive steering limit + suspension-driven responsiveness
-    const maxSteer = lerp(0.56, 0.17, clamp(absSpeed / 70, 0, 1));
-    const targetSteer = steerInput * maxSteer;
+    // NFS Heat Brake-to-Drift / Handbrake initiation & throttle drift sustain
+    const signedSlip =
+      absSpeed > 4.5 ? Math.atan2(vLat, Math.max(Math.abs(vLong), 3.0)) : 0;
+    const brakeToDriftActive =
+      vLong > 11 && effectiveBrake > 0.22 && Math.abs(steerInput) > 0.28;
+    const handbrakeDriftActive = vLong > 7 && handbrake;
+    const throttleSustain =
+      this.isDrifting &&
+      vLong > 9 &&
+      effectiveThrottle > 0.35 &&
+      Math.abs(steerInput) > 0.12;
+
+    const targetDriftEngage = handbrakeDriftActive
+      ? 1.0
+      : brakeToDriftActive
+        ? 0.92
+        : throttleSustain
+          ? 0.56
+          : 0.0;
+    const engageRate = targetDriftEngage > this.driftEngage ? 10.5 : 4.2;
+    this.driftEngage = lerp(this.driftEngage, targetDriftEngage, clamp(engageRate * dt, 0, 1));
+
+    // Speed-sensitive steering limit + automatic counter-steer assist during slides
+    const maxSteer = lerp(0.58, 0.19, clamp(absSpeed / 74, 0, 1));
+    let targetSteer = steerInput * maxSteer;
+    if (vLong > 7 && Math.abs(signedSlip) > 0.12) {
+      const counterAssist = clamp(signedSlip * 0.44, -0.34, 0.34);
+      const assistWeight =
+        Math.abs(steerInput) < 0.22 ? 0.65 : steerInput * signedSlip >= 0 ? 0.45 : 0.22;
+      targetSteer = clamp(targetSteer + counterAssist * assistWeight, -0.62, 0.62);
+    }
+
     const steerRate =
       Math.abs(targetSteer) > Math.abs(this.steerAngle)
         ? d.steerResponsiveness
-        : d.steerResponsiveness * 1.32;
+        : d.steerResponsiveness * 1.35;
     this.steerAngle = lerp(this.steerAngle, targetSteer, clamp(steerRate * dt, 0, 1));
 
     // Engine RPM & torque calculation
@@ -405,7 +485,7 @@ export class CarPhysics {
     );
 
     // Turbo boost & blow-off valve whistle trigger
-    const boostThresholdRpm = d.redlineRpm * 0.4;
+    const boostThresholdRpm = d.redlineRpm * 0.38;
     const boostDemand =
       effectiveThrottle > 0.45 && this.rpm > boostThresholdRpm && this.shiftCutTimer <= 0
         ? clamp(
@@ -416,7 +496,7 @@ export class CarPhysics {
           )
         : 0;
     if (boostDemand > this.turboBoost) {
-      this.turboBoost = lerp(this.turboBoost, boostDemand, clamp(3.6 * dt, 0, 1));
+      this.turboBoost = lerp(this.turboBoost, boostDemand, clamp(3.8 * dt, 0, 1));
     } else {
       const liftedThrottle =
         this.prevThrottle - effectiveThrottle > 0.35 || this.shiftCutTimer > 0.08;
@@ -429,10 +509,10 @@ export class CarPhysics {
     }
     this.prevThrottle = effectiveThrottle;
 
-    // Longitudinal forces (real mass from class + armor directly scales acceleration!)
+    // Longitudinal forces
     const revLimiterCut = this.rpm >= d.redlineRpm + 160 ? 0.12 : 1;
     const shiftCut = this.shiftCutTimer > 0 ? 0.15 : 1;
-    const turboBonus = 1 + this.turboBoost * 0.16;
+    const turboBonus = 1 + this.turboBoost * 0.18;
     const engineTorque =
       d.maxTorqueNm *
       engineTorqueCurve(this.rpm, d.redlineRpm) *
@@ -448,34 +528,46 @@ export class CarPhysics {
       driveForce = 0;
     }
 
-    const maxDriveTraction = d.massKg * 9.81 * 1.18 * effectiveGrip;
+    const maxDriveTraction = d.massKg * 9.81 * 1.2 * effectiveGrip;
     driveForce = clamp(driveForce, -maxDriveTraction, maxDriveTraction);
 
     let brakeForce = 0;
     const maxBrakeDecel = 19.5 * effectiveGrip;
     if (effectiveBrake > 0.01) {
       if (Math.abs(vLong) > 0.25) {
-        brakeForce = -Math.sign(vLong) * d.massKg * maxBrakeDecel * effectiveBrake;
+        // Reduce longitudinal decel slightly during brake-to-drift so corner speed flows smoothly
+        const btdBrakeScale = brakeToDriftActive ? 0.62 : 1.0;
+        brakeForce = -Math.sign(vLong) * d.massKg * maxBrakeDecel * effectiveBrake * btdBrakeScale;
       } else {
         vLong = 0;
       }
     }
     if (handbrake && Math.abs(vLong) > 0.4) {
-      brakeForce += -Math.sign(vLong) * d.massKg * 5.2 * effectiveGrip;
+      brakeForce += -Math.sign(vLong) * d.massKg * 4.4 * effectiveGrip;
     }
 
-    // Aero drag + asphalt/offroad rolling resistance (offroad tires lose virtually no speed on sand!)
     const aeroDrag = -d.aeroDragCoeff * vLong * Math.abs(vLong);
     const rollingDrag = -(16 + extraRollingDrag) * vLong;
     const totalLongForce = driveForce + brakeForce + aeroDrag + rollingDrag;
     const aLong = totalLongForce / d.massKg;
 
-    // Lateral forces (tire grip + class balance + suspension stiffness)
+    // Wet road rear traction feel (slightly looser tail on wet asphalt, more stable on Wet tires)
+    const wetRearFactor =
+      weatherMode === 'rain'
+        ? d.tireType === 'wet'
+          ? 0.96
+          : 0.85
+        : weatherMode === 'sunset' || weatherMode === 'neon_night'
+          ? 0.95
+          : 1.0;
+
+    // Lateral forces (grip-to-drift blend + rear traction loss)
     const grip = clamp(effectiveGrip, 0.45, 1.38);
-    const rearGripFactor = handbrake ? 0.34 : d.rearDriftBias;
+    const driftRearScale = lerp(1.0, 0.38, this.driftEngage);
+    const rearGripFactor = d.rearDriftBias * driftRearScale * wetRearFactor;
     const frontCorneringStiffness = d.frontStiffness * grip;
-    const rearCorneringStiffness = d.rearStiffness * grip * (handbrake ? 0.36 : 1);
-    const maxFrontLat = 11.4 * grip * d.massKg;
+    const rearCorneringStiffness = d.rearStiffness * grip * lerp(1.0, 0.42, this.driftEngage);
+    const maxFrontLat = 11.6 * grip * d.massKg;
     const maxRearLat = 11.8 * grip * rearGripFactor * d.massKg;
 
     let aLat = 0;
@@ -497,12 +589,23 @@ export class CarPhysics {
       aLat = (fFrontLat + fRearLat) / d.massKg;
 
       const driftKick =
-        handbrake && vLong > 6
-          ? this.steerAngle * clamp(vLong / 22, 0.2, 1.15) * (d.massKg * 3.15)
+        (handbrakeDriftActive || brakeToDriftActive) && vLong > 6
+          ? steerInput *
+            maxSteer *
+            clamp(vLong / 20, 0.25, 1.15) *
+            (d.massKg * (handbrakeDriftActive ? 3.25 : 2.35))
           : 0;
 
-      const yawDamp = -this.yawRate * (handbrake ? d.massKg * 0.82 : d.massKg * 1.52);
-      yawAccel = (fFrontLat * LF - fRearLat * LR + driftKick + yawDamp) / d.inertiaY;
+      // Spinout guard & stabilizing counter-yaw damping past ~24 deg slip angle
+      const excessSlip =
+        Math.abs(signedSlip) > 0.42
+          ? Math.sign(signedSlip) * (Math.abs(signedSlip) - 0.42)
+          : 0;
+      const counterStabilizer = excessSlip * d.massKg * 6.8;
+
+      const yawDamp = -this.yawRate * d.massKg * lerp(1.52, 0.92, this.driftEngage);
+      yawAccel =
+        (fFrontLat * LF - fRearLat * LR + driftKick + counterStabilizer + yawDamp) / d.inertiaY;
     } else {
       vLat *= 0.82;
       this.yawRate *= 0.78;
@@ -518,6 +621,11 @@ export class CarPhysics {
     } else {
       vLong = nextVLong;
       vLat = nextVLat * (absSpeed < 3.5 ? 0.92 : 0.994);
+      // Soft cap lateral speed relative to forward speed so slip stays below ~46 deg
+      if (vLong > 8) {
+        const maxVLat = vLong * 1.02;
+        vLat = clamp(vLat, -maxVLat, maxVLat);
+      }
       this.yawRate = clamp(this.yawRate + yawAccel * dt, -3.2, 3.2);
     }
 
@@ -537,9 +645,9 @@ export class CarPhysics {
 
     this.wheelSpin += (vLong / d.wheelRadius) * dt;
 
-    // Weight transfer driven directly by suspension stiffness!
-    const targetPitch = clamp(-aLong * d.pitchScale, -0.075, 0.095);
-    const targetRoll = clamp(aLat * d.rollScale, -0.11, 0.11);
+    // Weight transfer driven directly by suspension stiffness (nose dive / launch squat / corner roll)
+    const targetPitch = clamp(-aLong * d.pitchScale, -0.095, 0.115);
+    const targetRoll = clamp(aLat * d.rollScale, -0.135, 0.135);
 
     this.pitchVel +=
       ((targetPitch - this.pitch) * d.pitchSpring - this.pitchVel * d.pitchDamp) * dt;
@@ -549,17 +657,48 @@ export class CarPhysics {
       ((targetRoll - this.roll) * d.rollSpring - this.rollVel * d.rollDamp) * dt;
     this.roll += this.rollVel * dt;
 
-    // Drift detection & tire slip telemetry
+    // Drift detection, live NFS Heat Multiplier & tire slip telemetry
     const speedAfter = Math.hypot(this.vx, this.vz);
     const slipAngleRad =
       speedAfter > 5.5 ? Math.abs(Math.atan2(vLat, Math.max(Math.abs(vLong), 1))) : 0;
     this.driftAngleDeg = (slipAngleRad * 180) / Math.PI;
-    this.isDrifting = speedAfter > 8.5 && this.driftAngleDeg > 11.5;
+    this.isDrifting = speedAfter > 8.5 && this.driftAngleDeg > 11.0;
 
-    const driftSlip = clamp((this.driftAngleDeg - 8) / 30, 0, 1);
+    if (this.isDrifting) {
+      this.driftDuration += dt;
+      this.driftGraceTimer = DRIFT_GRACE_MAX_SEC;
+      this.driftMultiplier =
+        this.driftDuration >= 9.8
+          ? 5
+          : this.driftDuration >= 6.5
+            ? 4
+            : this.driftDuration >= 3.8
+              ? 3
+              : this.driftDuration >= 1.5
+                ? 2
+                : 1;
+      const rate = (speedAfter * 1.35 + this.driftAngleDeg * 2.2) * this.driftMultiplier;
+      this.driftPoints += rate * dt;
+    } else if (this.driftGraceTimer > 0) {
+      this.driftGraceTimer = Math.max(0, this.driftGraceTimer - dt);
+      if (this.driftGraceTimer === 0) {
+        this.driftDuration = 0;
+        this.driftMultiplier = 1;
+        this.driftPoints = 0;
+      }
+    }
+
+    if (this.impactImpulse > 0.5) {
+      this.driftDuration = 0;
+      this.driftGraceTimer = 0;
+      this.driftMultiplier = 1;
+      this.driftPoints = 0;
+    }
+
+    const driftSlip = clamp((this.driftAngleDeg - 7.5) / 28, 0, 1);
     const brakeSlip =
       effectiveBrake > 0.65 && speedAfter > 10 ? clamp((effectiveBrake - 0.5) * 0.7, 0, 0.5) : 0;
-    const handbrakeSlip = handbrake && speedAfter > 6 ? 0.65 : 0;
+    const handbrakeSlip = handbrake && speedAfter > 6 ? 0.68 : 0;
     const targetSlip = clamp(Math.max(driftSlip, brakeSlip, handbrakeSlip), 0, 1);
     this.slipIntensity = lerp(this.slipIntensity, targetSlip, clamp(10 * dt, 0, 1));
 
@@ -578,18 +717,18 @@ export class CarPhysics {
 
     if (this.x < minX) {
       this.x = minX;
-      this.applyWallBounce(1, 0);
+      this.applyWallSlide(1, 0, r);
     } else if (this.x > maxX) {
       this.x = maxX;
-      this.applyWallBounce(-1, 0);
+      this.applyWallSlide(-1, 0, r);
     }
 
     if (this.z < minZ) {
       this.z = minZ;
-      this.applyWallBounce(0, 1);
+      this.applyWallSlide(0, 1, r);
     } else if (this.z > maxZ) {
       this.z = maxZ;
-      this.applyWallBounce(0, -1);
+      this.applyWallSlide(0, -1, r);
     }
 
     for (let i = 0; i < colliders.length; i++) {
@@ -608,7 +747,7 @@ export class CarPhysics {
           const pen = r - dist;
           this.x += nx * pen;
           this.z += nz * pen;
-          this.applyWallBounce(nx, nz);
+          this.applyWallSlide(nx, nz, r);
         } else {
           const dLeft = Math.abs(this.x - box.minX);
           const dRight = Math.abs(box.maxX - this.x);
@@ -617,34 +756,69 @@ export class CarPhysics {
           const m = Math.min(dLeft, dRight, dTop, dBottom);
           if (m === dLeft) {
             this.x = box.minX - r;
-            this.applyWallBounce(-1, 0);
+            this.applyWallSlide(-1, 0, r);
           } else if (m === dRight) {
             this.x = box.maxX + r;
-            this.applyWallBounce(1, 0);
+            this.applyWallSlide(1, 0, r);
           } else if (m === dTop) {
             this.z = box.minZ - r;
-            this.applyWallBounce(0, -1);
+            this.applyWallSlide(0, -1, r);
           } else {
             this.z = box.maxZ + r;
-            this.applyWallBounce(0, 1);
+            this.applyWallSlide(0, 1, r);
           }
         }
       }
     }
   }
 
-  private applyWallBounce(nx: number, nz: number): void {
+  /** Smooth tangential guardrail sliding preserving speed along barriers while triggering spark contacts. */
+  private applyWallSlide(nx: number, nz: number, radius: number): void {
     const vn = this.vx * nx + this.vz * nz;
-    if (vn < 0) {
+    const tx = -nz;
+    const tz = nx;
+    const vt = this.vx * tx + this.vz * tz;
+    const speed = Math.hypot(this.vx, this.vz);
+
+    if (vn <= 0.15) {
       const impact = clamp(-vn / 24, 0, 1);
       if (impact > this.impactImpulse) this.impactImpulse = impact;
-      const restitution = 0.2;
-      this.vx -= (1 + restitution) * vn * nx;
-      this.vz -= (1 + restitution) * vn * nz;
-      const damp = this.derived.impactDamping;
-      this.vx *= damp;
-      this.vz *= damp;
-      this.yawRate *= 0.55;
+
+      const isGlancing = Math.abs(vt) > Math.abs(vn) * 1.15;
+      const restitution = isGlancing ? 0.05 : 0.16;
+      const vnNew = vn < 0 ? -vn * restitution : vn;
+
+      // Preserve 95-97% tangential velocity when sliding along guardrails
+      const tangentKeep = isGlancing
+        ? 0.96
+        : lerp(0.84, 0.95, clamp(this.derived.impactDamping - 0.84, 0, 1));
+      const vtNew = vt * tangentKeep;
+
+      this.vx = tx * vtNew + nx * vnNew;
+      this.vz = tz * vtNew + nz * vnNew;
+      this.yawRate *= 0.62;
+
+      // Gently align heading along the guardrail tangent on shallow scrapes so car never snags
+      if (isGlancing && speed > 7) {
+        const tangentHeading =
+          vt >= 0 ? Math.atan2(tx, tz) : Math.atan2(-tx, -tz);
+        const hDiff = wrapAngle(tangentHeading - this.heading);
+        if (Math.abs(hDiff) < 0.72) {
+          this.heading += clamp(hDiff * 0.18, -0.055, 0.055);
+        }
+      }
+
+      if (speed > 5.5) {
+        const scrape = clamp(Math.abs(vt) / 24, 0.25, 1);
+        if (scrape > this.wallScrapeIntensity) {
+          this.isWallScraping = true;
+          this.wallScrapeIntensity = scrape;
+          this.wallContactX = this.x - nx * radius;
+          this.wallContactZ = this.z - nz * radius;
+          this.wallNormalX = nx;
+          this.wallNormalZ = nz;
+        }
+      }
     }
   }
 
@@ -682,10 +856,19 @@ export class CarPhysics {
       this.lastHandbrake || (this.lastBrake > 0.08 && !t.isReversing);
     t.isDrifting = this.isDrifting;
     t.driftAngleDeg = this.driftAngleDeg;
+    t.driftMultiplier = this.driftMultiplier;
+    t.driftPoints = Math.round(this.driftPoints);
+    t.driftChainRatio = clamp(this.driftGraceTimer / DRIFT_GRACE_MAX_SEC, 0, 1);
     t.slipIntensity = this.slipIntensity;
     t.turboBoost = this.turboBoost;
     t.blowOffTrigger = this.blowOffTrigger;
     t.impactImpulse = this.impactImpulse;
+    t.isWallScraping = this.isWallScraping;
+    t.wallScrapeIntensity = this.wallScrapeIntensity;
+    t.wallContactX = this.wallContactX;
+    t.wallContactZ = this.wallContactZ;
+    t.wallNormalX = this.wallNormalX;
+    t.wallNormalZ = this.wallNormalZ;
     t.surface = this.currentSurface;
     t.maxDurability = this.derived.durability;
     t.massKg = Math.round(this.derived.massKg);

@@ -34,6 +34,7 @@ export interface VehicleClassSpec {
 }
 
 export interface DerivedVehiclePhysics {
+  tireType: TireType;
   massKg: number;
   inertiaY: number;
   maxTorqueNm: number;
@@ -291,11 +292,12 @@ export function computeDerivedPhysics(setup: VehicleSetup): DerivedVehiclePhysic
   const pitchDamp = 6.2 + stiff * 6.4;
   const rollSpring = 24 + stiff * 48;
   const rollDamp = 5.8 + stiff * 5.8;
-  const pitchScale = 0.0068 - stiff * 0.0042;
-  const rollScale = 0.0086 - stiff * 0.0056;
+  const pitchScale = 0.0085 - stiff * 0.0046;
+  const rollScale = 0.0106 - stiff * 0.0062;
   const steerResponsiveness = 6.4 + stiff * 3.8;
 
   return {
+    tireType: setup.tireType,
     massKg,
     inertiaY,
     maxTorqueNm,

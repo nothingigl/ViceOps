@@ -47,7 +47,9 @@ export class CarMesh {
   private readonly headlightSpot: THREE.SpotLight;
   private readonly spotTarget = new THREE.Object3D();
   private readonly underglowMat: THREE.MeshBasicMaterial;
+  private readonly underglowCoreMat: THREE.MeshBasicMaterial;
   private readonly underglowPlane: THREE.Mesh;
+  private readonly underglowCorePlane: THREE.Mesh;
   private readonly brakeGlowPlane: THREE.Mesh;
 
   private readonly sharedGeometries: THREE.BufferGeometry[] = [];
@@ -158,6 +160,22 @@ export class CarMesh {
     this.underglowPlane.position.set(0, 0.04, 0);
     this.root.add(this.underglowPlane);
 
+    const underglowCoreGeo = trackSharedGeo(new THREE.PlaneGeometry(2.75, 4.45));
+    underglowCoreGeo.rotateX(-Math.PI / 2);
+    this.underglowCoreMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x00f0ff,
+        map: whiteGlowTex,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    this.underglowCorePlane = new THREE.Mesh(underglowCoreGeo, this.underglowCoreMat);
+    this.underglowCorePlane.position.set(0, 0.048, 0);
+    this.root.add(this.underglowCorePlane);
+
     const brakeGlowGeo = trackSharedGeo(new THREE.PlaneGeometry(3.4, 3.6));
     brakeGlowGeo.rotateX(-Math.PI / 2);
     this.brakeGlowMat = trackMat(
@@ -193,6 +211,7 @@ export class CarMesh {
     this.headlightSpot.visible = !enabled;
     this.headlightConeMat.opacity = enabled ? 0.035 : 0.11;
     this.underglowMat.opacity = enabled ? 0.85 : 0.72;
+    this.underglowCoreMat.opacity = enabled ? 0.95 : 0.85;
     this.brakeGlowMat.opacity = enabled ? 0.24 : 0.16;
     this.brakeLightMat.emissiveIntensity = enabled ? 1.4 : 0.85;
   }
@@ -202,6 +221,7 @@ export class CarMesh {
     this.bodyMat.color.set(setup.primaryColor);
     this.neonTrimMat.color.set(setup.accentColor);
     this.underglowMat.color.set(setup.accentColor);
+    this.underglowCoreMat.color.set(setup.accentColor);
 
     const heavyArmor = setup.armorLevel >= 3;
     const needsRebuild =
@@ -255,6 +275,7 @@ export class CarMesh {
       this.hoodAnchor.position.set(0, 1.72, 0.56);
       this.headlightSpot.position.set(0, 1.02, 2.38);
       this.underglowPlane.scale.set(1.16, 1, 1.06);
+      this.underglowCorePlane.scale.set(1.14, 1, 1.05);
       this.brakeGlowPlane.position.set(0, 0.045, -3.45);
     } else if (vehicleClass === 'interceptor') {
       this.buildInterceptor(heavyArmor);
@@ -262,6 +283,7 @@ export class CarMesh {
       this.hoodAnchor.position.set(0, 1.14, 0.58);
       this.headlightSpot.position.set(0, 0.62, 2.75);
       this.underglowPlane.scale.set(1.08, 1, 1.14);
+      this.underglowCorePlane.scale.set(1.06, 1, 1.12);
       this.brakeGlowPlane.position.set(0, 0.045, -3.6);
     } else {
       this.buildStreetCoupe(heavyArmor);
@@ -269,6 +291,7 @@ export class CarMesh {
       this.hoodAnchor.position.set(0, 1.28, 0.52);
       this.headlightSpot.position.set(0, 0.72, 2.45);
       this.underglowPlane.scale.set(1.0, 1, 1.0);
+      this.underglowCorePlane.scale.set(1.0, 1, 1.0);
       this.brakeGlowPlane.position.set(0, 0.045, -3.35);
     }
   }
@@ -405,12 +428,15 @@ export class CarMesh {
     }
     this.addHeadlightCones(0.64, 0.52, 2.52);
 
-    const tailBar = new THREE.Mesh(
-      this.trackDynGeo(new THREE.BoxGeometry(1.9, 0.13, 0.08)),
-      this.brakeLightMat,
-    );
-    tailBar.position.set(0, 0.68, -2.24);
-    this.chassisGroup.add(tailBar);
+    const tailSlitGeo = this.trackDynGeo(new THREE.BoxGeometry(0.11, 0.22, 0.08));
+    for (const side of [-1, 1]) {
+      for (const offset of [0.54, 0.72, 0.9]) {
+        const slit = new THREE.Mesh(tailSlitGeo, this.brakeLightMat);
+        slit.position.set(side * offset, 0.68, -2.24);
+        slit.rotation.z = side * -0.14;
+        this.chassisGroup.add(slit);
+      }
+    }
 
     if (heavyArmor) {
       this.addArmorBars(2.14, 2.6, 0.44);
@@ -836,7 +862,8 @@ export class CarMesh {
 
     this.headlightSpot.intensity = 46 * headlightStrength;
     this.headlightConeMat.opacity = 0.11 * headlightStrength;
-    this.underglowMat.opacity = 0.45 + 0.35 * headlightStrength;
+    this.underglowMat.opacity = 0.52 + 0.36 * headlightStrength;
+    this.underglowCoreMat.opacity = 0.65 + 0.3 * headlightStrength;
   }
 
   public dispose(): void {

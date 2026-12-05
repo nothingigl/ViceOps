@@ -30,6 +30,7 @@ import {
   GadgetSystem,
   TIRE_LABELS,
   VEHICLE_CLASS_SPECS,
+  VehicleEffects,
   type TransmissionMode,
 } from '../vehicle';
 import {
@@ -75,6 +76,7 @@ export class GameEngine {
   private readonly weather: WeatherSystem;
   private readonly carPhysics: CarPhysics;
   private readonly carMesh: CarMesh;
+  private readonly vehicleEffects: VehicleEffects;
   private readonly gadgets: GadgetSystem;
   private readonly trafficAndPolice: TrafficAndPoliceSystem;
   private readonly contractEngine: ContractEngine;
@@ -151,7 +153,7 @@ export class GameEngine {
     this.cruiseScene = new THREE.Scene();
     this.city = buildCity();
     this.cruiseScene.add(this.city.group);
-    this.weather = new WeatherSystem(this.cruiseScene, this.city, 'neon_night');
+    this.weather = new WeatherSystem(this.cruiseScene, this.city, this.renderer, 'sunset');
 
     this.gadgets = new GadgetSystem();
     this.gadgets.setEquipped(activeSetup.gadgets);
@@ -163,11 +165,14 @@ export class GameEngine {
     this.contractEngine = new ContractEngine();
     this.cruiseScene.add(this.contractEngine.group);
 
-    // 4. Decoupled fixed-timestep CarPhysics + procedural 3D CarMesh
+    // 4. Decoupled fixed-timestep CarPhysics + procedural 3D CarMesh + pooled FX
     const { x, z, heading } = this.city.spawnPoint;
     this.carPhysics = new CarPhysics(x, z, heading, activeSetup);
     this.carMesh = new CarMesh(activeSetup);
     this.cruiseScene.add(this.carMesh.root);
+
+    this.vehicleEffects = new VehicleEffects();
+    this.cruiseScene.add(this.vehicleEffects.group);
 
     // 5. Cinematic camera rig
     const aspect =
@@ -180,6 +185,7 @@ export class GameEngine {
       this.carPhysics.getTelemetry(),
       this.weather.getHeadlightStrength(),
     );
+    this.vehicleEffects.reset(initialTransform, activeSetup.vehicleClass);
     this.cameraRig.snapToCar(initialTransform);
 
     // 6. Procedural Web Audio synthesizer
@@ -350,6 +356,7 @@ export class GameEngine {
 
     this.weather.setGraphicsQuality(quality);
     this.carMesh.setGraphicsQuality(quality);
+    this.vehicleEffects.setGraphicsQuality(quality);
     this.garageView.setGraphicsQuality(quality);
     this.mainMenu.setGraphicsQuality(quality);
     this.hud.setGraphicsQuality(quality);
@@ -484,6 +491,13 @@ export class GameEngine {
       this.cameraRig.update(frameDelta, transform, telemetry, this.carMesh);
       this.audio.update(telemetry, this.weather.getMode(), this.lastSirenProximity, frameDelta);
     }
+    this.vehicleEffects.update(
+      simulationActive ? frameDelta : 0,
+      transform,
+      telemetry,
+      this.saveManager.getActiveVehicle().vehicleClass,
+      this.cameraRig.camera.quaternion,
+    );
 
     const contractSnap = this.contractEngine.getSnapshot();
     this.hud.updateTelemetry(telemetry, frameDelta);
@@ -769,6 +783,7 @@ export class GameEngine {
 
     const snap = this.carPhysics.getInterpolatedTransform(1);
     this.carMesh.sync(snap, this.carPhysics.getTelemetry(), this.weather.getHeadlightStrength());
+    this.vehicleEffects.reset(snap, activeSetup.vehicleClass);
     this.cameraRig.snapToCar(snap);
 
     this.hud.setVehicleSetup(activeSetup);
@@ -957,6 +972,7 @@ export class GameEngine {
     this.carPhysics.reset(spawn.x, spawn.z, spawn.heading);
     const snap = this.carPhysics.getInterpolatedTransform(1);
     this.carMesh.sync(snap, this.carPhysics.getTelemetry(), this.weather.getHeadlightStrength());
+    this.vehicleEffects.reset(snap, this.saveManager.getActiveVehicle().vehicleClass);
     this.cameraRig.snapToCar(snap);
     if (this.paused) {
       this.togglePause();
@@ -1032,6 +1048,7 @@ export class GameEngine {
     this.contractEngine.dispose();
     this.garageView.dispose();
     this.carMesh.dispose();
+    this.vehicleEffects.dispose();
     this.weather.dispose();
     this.city.dispose();
     this.renderer.dispose();

@@ -395,11 +395,29 @@ body,
 .hud-rpm-meta {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   letter-spacing: 0.06em;
+}
+
+.hud-rpm-meta b {
+  color: var(--text-primary);
+}
+
+.hud-tel-drift {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: rgba(143, 166, 196, 0.45);
+  transition: color 0.14s ease, text-shadow 0.14s ease;
+}
+
+.hud-tel-drift.is-active {
+  color: var(--accent-amber);
+  text-shadow: 0 0 12px rgba(255, 174, 66, 0.8);
 }
 
 /* Mobile Touch Controls */
@@ -1632,8 +1650,8 @@ body,
 }
 
 .legend-dot--target::before {
-  background: var(--accent-cyan);
-  box-shadow: 0 0 8px var(--accent-cyan);
+  background: #e83cff;
+  box-shadow: 0 0 8px #e83cff;
 }
 
 .legend-dot--extract::before {
@@ -2043,17 +2061,18 @@ body,
   color: var(--text-primary);
 }
 
-/* Stage 3: Compact 2D Minimap & Gadget Bar */
+/* Stage 3: Compact Circular 2D Minimap & Gadget Bar */
 .hud-minimap {
   position: absolute;
   left: max(18px, env(safe-area-inset-left));
   bottom: max(18px, env(safe-area-inset-bottom));
-  width: 146px;
-  height: 146px;
-  padding: 5px;
-  border-radius: 16px;
+  width: 152px;
+  height: 152px;
+  padding: 4px;
+  border-radius: 50%;
   overflow: hidden;
-  border-color: rgba(0, 240, 255, 0.36);
+  border: 1.5px solid rgba(0, 240, 255, 0.52);
+  box-shadow: 0 0 24px rgba(0, 240, 255, 0.2), inset 0 0 18px rgba(0, 240, 255, 0.14);
 }
 
 .hud-minimap.is-touch-layout {
@@ -2066,7 +2085,7 @@ body,
   width: 100%;
   height: 100%;
   display: block;
-  border-radius: 11px;
+  border-radius: 50%;
 }
 
 .hud-gadget-bar {
@@ -2810,15 +2829,15 @@ body,
     padding: 5px 11px;
   }
 
-  /* Compact Minimap positioned cleanly above left steering pads */
+  /* Compact Circular Minimap positioned cleanly above left steering pads */
   .hud-minimap,
   .hud-minimap.is-touch-layout {
     left: max(12px, env(safe-area-inset-left));
     bottom: max(84px, calc(env(safe-area-inset-bottom) + 76px));
-    width: 96px;
-    height: 96px;
-    padding: 4px;
-    border-radius: 12px;
+    width: 98px;
+    height: 98px;
+    padding: 3px;
+    border-radius: 50%;
   }
 
   /* 2 Tactical Gadgets anchored cleanly at bottom-center between thumbs */

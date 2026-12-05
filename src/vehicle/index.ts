@@ -31,3 +31,4 @@ export type {
   GadgetSpec,
   SmokeZone,
 } from './Gadgets';
+export { VehicleEffects } from './VehicleEffects';

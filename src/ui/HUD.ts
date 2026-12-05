@@ -6,6 +6,7 @@ import type { CarTelemetry, TransmissionMode } from '../vehicle/CarPhysics';
 import type { GadgetSlotSnapshot, SmokeZone } from '../vehicle/Gadgets';
 import { TIRE_LABELS, VEHICLE_CLASS_SPECS } from '../vehicle/VehicleSpecs';
 import type { RadarPoint } from '../world/TrafficAndPolice';
+import { WORLD_MAP } from '../world/WorldMapData';
 import { WEATHER_LABELS } from '../world/WeatherSystem';
 import type { TouchVisibilityMode } from './TouchControls';
 
@@ -47,9 +48,6 @@ const GYRO_STATUS_TEXT: Record<GyroStatus, string> = {
   denied: 'Доступ запрещён браузером',
 };
 
-const ROAD_COORDS = [-320, -160, 0, 160, 320];
-const BLOCK_CENTERS = [-240, -80, 80, 240];
-
 function formatTimer(sec: number): string {
   const s = Math.max(0, Math.ceil(sec));
   const m = Math.floor(s / 60);
@@ -65,7 +63,9 @@ export class HUD {
   private readonly transBadgeEl: HTMLButtonElement;
   private readonly rpmFillEl: HTMLDivElement;
   private readonly rpmTextEl: HTMLSpanElement;
+  private readonly telDriftMultEl: HTMLSpanElement;
   private readonly driftBannerEl: HTMLDivElement;
+  private readonly driftMultEl: HTMLSpanElement;
   private readonly driftAngleEl: HTMLSpanElement;
   private readonly driftBarFillEl: HTMLDivElement;
   private readonly surfacePillEl: HTMLDivElement;
@@ -177,7 +177,7 @@ export class HUD {
       <div class="hud-center-stack">
         <div class="hud-drift-banner" data-role="drift-banner">
           <div class="hud-drift-header">
-            <span class="hud-drift-label">ДРИФТ</span>
+            <span class="hud-drift-label" data-role="drift-mult">ДРИФТ ×1</span>
             <span class="hud-drift-angle" data-role="drift-angle">0°</span>
           </div>
           <div class="hud-drift-bar">
@@ -224,8 +224,8 @@ export class HUD {
           <div class="hud-rpm-fill" data-role="rpm-fill"></div>
         </div>
         <div class="hud-rpm-meta">
-          <span>ОБ/МИН</span>
-          <span data-role="rpm-text">950</span>
+          <span>ОБ/МИН <b data-role="rpm-text">950</b></span>
+          <span class="hud-tel-drift" data-role="tel-drift-mult">ДРИФТ ×1</span>
         </div>
       </section>
 
@@ -361,7 +361,9 @@ export class HUD {
     this.transBadgeEl = q('[data-role="trans-badge"]');
     this.rpmFillEl = q('[data-role="rpm-fill"]');
     this.rpmTextEl = q('[data-role="rpm-text"]');
+    this.telDriftMultEl = q('[data-role="tel-drift-mult"]');
     this.driftBannerEl = q('[data-role="drift-banner"]');
+    this.driftMultEl = q('[data-role="drift-mult"]');
     this.driftAngleEl = q('[data-role="drift-angle"]');
     this.driftBarFillEl = q('[data-role="drift-bar-fill"]');
     this.surfacePillEl = q('[data-role="surface-pill"]');
@@ -497,12 +499,21 @@ export class HUD {
     this.rpmFillEl.classList.toggle('is-redline', rpmRatio > 0.86);
     this.rpmTextEl.textContent = String(Math.round(telemetry.rpm / 50) * 50);
 
-    const drifting = telemetry.isDrifting;
-    this.driftBannerEl.classList.toggle('is-active', drifting);
-    if (drifting) {
-      this.driftAngleEl.textContent = `${Math.round(telemetry.driftAngleDeg)}°`;
-      const fill = Math.min(1, telemetry.driftAngleDeg / 45);
+    const showDrift = telemetry.isDrifting || telemetry.driftChainRatio > 0.01;
+    this.driftBannerEl.classList.toggle('is-active', showDrift);
+    this.telDriftMultEl.classList.toggle('is-active', showDrift);
+    if (showDrift) {
+      this.driftMultEl.textContent = `ДРИФТ ×${telemetry.driftMultiplier}`;
+      this.telDriftMultEl.textContent = `ДРИФТ ×${telemetry.driftMultiplier}`;
+      this.driftAngleEl.textContent = telemetry.isDrifting
+        ? `${Math.round(telemetry.driftAngleDeg)}° • +${telemetry.driftPoints}`
+        : `+${telemetry.driftPoints}`;
+      const fill = telemetry.isDrifting
+        ? Math.max(telemetry.driftChainRatio, Math.min(1, telemetry.driftAngleDeg / 42))
+        : telemetry.driftChainRatio;
       this.driftBarFillEl.style.transform = `scaleX(${fill.toFixed(3)})`;
+    } else {
+      this.telDriftMultEl.textContent = 'ДРИФТ ×1';
     }
 
     this.surfacePillEl.classList.toggle('is-active', telemetry.surface === 'offroad');
@@ -583,96 +594,145 @@ export class HUD {
     const ctx = this.minimapCtx;
     const size = this.minimapCanvas.width;
     const half = size * 0.5;
-    const radarRange = 210; // meters visible from center to edge
+    const radarRange = 235;
     const scale = half / radarRange;
 
-    ctx.clearRect(0, 0, size, size);
+    const fwdX = Math.sin(input.playerHeading);
+    const fwdZ = Math.cos(input.playerHeading);
+    const rightX = -fwdZ;
+    const rightZ = fwdX;
 
-    // Dark tactical radar backdrop
-    ctx.fillStyle = 'rgba(6, 14, 28, 0.92)';
+    const toX = (wx: number, wz: number) =>
+      half + ((wx - input.playerX) * rightX + (wz - input.playerZ) * rightZ) * scale;
+    const toY = (wx: number, wz: number) =>
+      half - ((wx - input.playerX) * fwdX + (wz - input.playerZ) * fwdZ) * scale;
+
+    const drawWorldRect = (
+      minX: number,
+      maxX: number,
+      minZ: number,
+      maxZ: number,
+      fill: string,
+      stroke?: string,
+    ) => {
+      ctx.beginPath();
+      ctx.moveTo(toX(minX, minZ), toY(minX, minZ));
+      ctx.lineTo(toX(maxX, minZ), toY(maxX, minZ));
+      ctx.lineTo(toX(maxX, maxZ), toY(maxX, maxZ));
+      ctx.lineTo(toX(minX, maxZ), toY(minX, maxZ));
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+      if (stroke) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+    };
+
+    ctx.clearRect(0, 0, size, size);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(half, half, half - 1, 0, Math.PI * 2);
+    ctx.clip();
+
+    // Deep Biscayne Bay backdrop
+    ctx.fillStyle = '#041020';
     ctx.fillRect(0, 0, size, size);
 
-    const toX = (wx: number) => half + (wx - input.playerX) * scale;
-    const toY = (wz: number) => half + (wz - input.playerZ) * scale;
+    // Landmasses with glowing cyan shorelines
+    const ml = WORLD_MAP.mainlandRect;
+    drawWorldRect(ml.minX, ml.maxX, ml.minZ, ml.maxZ, '#091b31', 'rgba(0, 240, 255, 0.55)');
+    const pi = WORLD_MAP.portIslandRect;
+    drawWorldRect(pi.minX, pi.maxX, pi.minZ, pi.maxZ, '#0c233f', 'rgba(0, 240, 255, 0.7)');
+    const ob = WORLD_MAP.oceanBeachRect;
+    drawWorldRect(ob.minX, ob.maxX, ob.minZ, ob.maxZ, '#091b31', 'rgba(0, 240, 255, 0.55)');
+    const bs = WORLD_MAP.beachSandRect;
+    drawWorldRect(bs.minX, bs.maxX, bs.minZ, bs.maxZ, 'rgba(135, 106, 76, 0.28)');
 
-    // Sandy beach shoulder indicator
-    const sandX = toX(333);
-    if (sandX < size) {
-      ctx.fillStyle = 'rgba(135, 106, 76, 0.25)';
-      ctx.fillRect(Math.max(0, sandX), 0, size - Math.max(0, sandX), size);
-    }
-    const sandY = toY(333);
-    if (sandY < size) {
-      ctx.fillStyle = 'rgba(135, 106, 76, 0.25)';
-      ctx.fillRect(0, Math.max(0, sandY), size, size - Math.max(0, sandY));
-    }
-
-    // Road grid lines
-    ctx.strokeStyle = 'rgba(0, 240, 255, 0.28)';
-    ctx.lineWidth = 4;
-    for (const rc of ROAD_COORDS) {
-      const rx = toX(rc);
-      if (rx >= -10 && rx <= size + 10) {
-        ctx.beginPath();
-        ctx.moveTo(rx, 0);
-        ctx.lineTo(rx, size);
-        ctx.stroke();
+    // Red Patrol Sectors
+    for (let i = 0; i < WORLD_MAP.patrolPolygons.length; i++) {
+      const poly = WORLD_MAP.patrolPolygons[i];
+      ctx.beginPath();
+      for (let j = 0; j < poly.points.length; j++) {
+        const [px, pz] = poly.points[j];
+        const sx = toX(px, pz);
+        const sy = toY(px, pz);
+        if (j === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
       }
-      const ry = toY(rc);
-      if (ry >= -10 && ry <= size + 10) {
-        ctx.beginPath();
-        ctx.moveTo(0, ry);
-        ctx.lineTo(size, ry);
-        ctx.stroke();
-      }
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(255, 42, 109, 0.22)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 42, 109, 0.65)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
     }
 
-    // City blocks
-    const blockPx = 124 * scale;
-    ctx.fillStyle = 'rgba(22, 36, 62, 0.9)';
-    for (const bx of BLOCK_CENTERS) {
-      for (const bz of BLOCK_CENTERS) {
-        const px = toX(bx) - blockPx * 0.5;
-        const py = toY(bz) - blockPx * 0.5;
-        if (px + blockPx < 0 || px > size || py + blockPx < 0 || py > size) continue;
-        ctx.fillRect(px, py, blockPx, blockPx);
+    // Road Network, Causeways & Port Bridges
+    ctx.lineCap = 'butt';
+    for (let i = 0; i < WORLD_MAP.roads.length; i++) {
+      const r = WORLD_MAP.roads[i];
+      const isCauseway = r.kind === 'causeway';
+      ctx.strokeStyle = isCauseway ? 'rgba(0, 248, 255, 0.78)' : 'rgba(0, 215, 255, 0.36)';
+      ctx.lineWidth = Math.max(3, r.halfWidth * (isCauseway ? 1.6 : 1.25) * scale);
+      ctx.beginPath();
+      if (r.axis === 'x') {
+        ctx.moveTo(toX(r.minAlong, r.fixedCoord), toY(r.minAlong, r.fixedCoord));
+        ctx.lineTo(toX(r.maxAlong, r.fixedCoord), toY(r.maxAlong, r.fixedCoord));
+      } else {
+        ctx.moveTo(toX(r.fixedCoord, r.minAlong), toY(r.fixedCoord, r.minAlong));
+        ctx.lineTo(toX(r.fixedCoord, r.maxAlong), toY(r.fixedCoord, r.maxAlong));
       }
+      ctx.stroke();
+    }
+
+    // City Blocks & Port Yards
+    for (let i = 0; i < WORLD_MAP.blocks.length; i++) {
+      const blk = WORLD_MAP.blocks[i];
+      drawWorldRect(
+        blk.minX,
+        blk.maxX,
+        blk.minZ,
+        blk.maxZ,
+        blk.district === 'port_yard' ? 'rgba(57, 255, 136, 0.16)' : 'rgba(18, 36, 62, 0.88)',
+      );
     }
 
     // Smoke clouds
     for (let i = 0; i < input.smokes.length; i++) {
       const s = input.smokes[i];
-      ctx.fillStyle = 'rgba(180, 210, 230, 0.45)';
+      ctx.fillStyle = 'rgba(190, 218, 238, 0.45)';
       ctx.beginPath();
-      ctx.arc(toX(s.x), toY(s.z), Math.max(4, s.radius * scale), 0, Math.PI * 2);
+      ctx.arc(toX(s.x, s.z), toY(s.x, s.z), Math.max(4, s.radius * scale), 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Roadblocks (amber warning diamonds)
+    // Roadblocks (amber warning markers)
     ctx.fillStyle = '#ffae42';
     for (let i = 0; i < input.roadblocks.length; i++) {
       const rb = input.roadblocks[i];
-      ctx.fillRect(toX(rb.x) - 3, toY(rb.z) - 3, 6, 6);
+      ctx.fillRect(toX(rb.x, rb.z) - 3, toY(rb.x, rb.z) - 3, 6, 6);
     }
 
-    // Police patrols (flashing red/blue dots, cyan when EMP-disabled)
+    // Police patrols & chasers (flashing red/blue dots, cyan when EMP-disabled)
     const flash = Math.floor(input.clockSec * 7) % 2 === 0;
     for (let i = 0; i < input.patrols.length; i++) {
       const p = input.patrols[i];
-      const px = toX(p.x);
-      const py = toY(p.z);
+      const px = toX(p.x, p.z);
+      const py = toY(p.x, p.z);
       ctx.fillStyle = p.disabled ? '#00f0ff' : flash ? '#ff2a6d' : '#2ea8ff';
       ctx.beginPath();
-      ctx.arc(px, py, 4.2, 0, Math.PI * 2);
+      ctx.arc(px, py, p.chasing ? 4.4 : 3.6, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Active Target / Extraction Waypoint + perimeter directional arrow
+    // Active Target (Magenta) / Extraction (Emerald) Waypoint + perimeter arrow
     if (input.waypoint) {
       const wp = input.waypoint;
-      const wpColor = wp.kind === 'extract' ? '#39ff88' : '#00f0ff';
-      const wx = toX(wp.x);
-      const wy = toY(wp.z);
+      const wpColor = wp.kind === 'extract' ? '#39ff88' : '#e83cff';
+      const wx = toX(wp.x, wp.z);
+      const wy = toY(wp.x, wp.z);
       const dx = wx - half;
       const dy = wy - half;
       const distPx = Math.hypot(dx, dy);
@@ -690,7 +750,6 @@ export class HUD {
         ctx.arc(wx, wy, 4, 0, Math.PI * 2);
         ctx.fill();
       } else {
-        // Clamp direction pointer cleanly to minimap perimeter
         const angle = Math.atan2(dy, dx);
         const edgeR = half - 11;
         const ex = half + Math.cos(angle) * edgeR;
@@ -710,19 +769,22 @@ export class HUD {
       }
     }
 
-    // Player arrow at center (points along heading: +Z is down on north-up map, +X is right)
-    ctx.save();
-    ctx.translate(half, half);
-    const canvasAngle = Math.atan2(Math.cos(input.playerHeading), Math.sin(input.playerHeading));
-    ctx.rotate(canvasAngle);
-    ctx.fillStyle = '#ffffff';
+    // Subtle radar ring + center cyan player chevron pointing UP (heading-up)
+    ctx.strokeStyle = 'rgba(0, 240, 255, 0.16)';
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(7, 0);
-    ctx.lineTo(-5, -4.5);
-    ctx.lineTo(-2.5, 0);
-    ctx.lineTo(-5, 4.5);
+    ctx.arc(half, half, half * 0.56, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = '#00f0ff';
+    ctx.beginPath();
+    ctx.moveTo(half, half - 7);
+    ctx.lineTo(half + 4.8, half + 5);
+    ctx.lineTo(half, half + 2.2);
+    ctx.lineTo(half - 4.8, half + 5);
     ctx.closePath();
     ctx.fill();
+
     ctx.restore();
   }
 

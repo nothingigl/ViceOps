@@ -1,6 +1,7 @@
 import type { DailyContractRecord, GadgetId, VehicleSetup } from '../types';
 import { GADGET_ORDER, GADGET_SPECS } from '../vehicle/Gadgets';
 import { TIRE_LABELS, VEHICLE_CLASS_SPECS } from '../vehicle/VehicleSpecs';
+import { WORLD_MAP } from '../world/WorldMapData';
 import { WEATHER_LABELS } from '../world/WeatherSystem';
 import {
   generateDailyContract,
@@ -18,11 +19,12 @@ export interface TacticalMapCallbacks {
   onShareDailyResult: (record: DailyContractRecord) => void;
 }
 
-const ROAD_COORDS = [-320, -160, 0, 160, 320];
-const BLOCK_CENTERS = [-240, -80, 80, 240];
-const MAP_MIN = -360;
-const MAP_MAX = 410;
-const MAP_SPAN = MAP_MAX - MAP_MIN;
+const MAP_MIN_X = -560;
+const MAP_MAX_X = 560;
+const MAP_MIN_Z = -410;
+const MAP_MAX_Z = 710;
+const MAP_SPAN_X = MAP_MAX_X - MAP_MIN_X;
+const MAP_SPAN_Z = MAP_MAX_Z - MAP_MIN_Z;
 
 export class TacticalMap {
   private readonly root: HTMLDivElement;
@@ -85,10 +87,10 @@ export class TacticalMap {
       <div class="tactical-layout">
         <section class="hud-glass tactical-tablet">
           <div class="tactical-tablet-bar">
-            <span class="tactical-kicker">ТАКТИЧЕСКИЙ ПЛАНШЕТ • СЕКТОР VICE COAST</span>
+            <span class="tactical-kicker">ТАКТИЧЕСКИЙ ПЛАНШЕТ • ПОБЕРЕЖЬЕ VICE COAST</span>
             <div class="tactical-legend">
               <span class="legend-dot legend-dot--start">Старт</span>
-              <span class="legend-dot legend-dot--target">Цель (5 сек.)</span>
+              <span class="legend-dot legend-dot--target">Зона цели</span>
               <span class="legend-dot legend-dot--extract">Эвакуация</span>
               <span class="legend-dot legend-dot--patrol">Патрули</span>
             </div>
@@ -163,7 +165,6 @@ export class TacticalMap {
       }
     });
 
-    // Click directly on any contract marker (including Daily) on the 2D canvas
     this.canvas.addEventListener('click', (e) => {
       const rect = this.canvas.getBoundingClientRect();
       const px = ((e.clientX - rect.left) / rect.width) * this.canvas.width;
@@ -173,8 +174,8 @@ export class TacticalMap {
       let bestDist = 42;
 
       const checkMarker = (c: TacticalContract, idx: number) => {
-        const tx = this.worldToCanvas(c.targetZone.x);
-        const ty = this.worldToCanvas(c.targetZone.z);
+        const tx = this.worldToCanvasX(c.targetZone.x);
+        const ty = this.worldToCanvasY(c.targetZone.z);
         const d = Math.hypot(px - tx, py - ty);
         if (d < bestDist) {
           bestDist = d;
@@ -212,7 +213,6 @@ export class TacticalMap {
     credits: number,
     dailyRecord: DailyContractRecord | null,
   ): void {
-    // Refresh daily contract automatically if calendar date rolled over
     const today = getTodayDateKey();
     if (this.dailyContract.dailyDate !== today) {
       this.dailyContract = generateDailyContract(today);
@@ -280,7 +280,6 @@ export class TacticalMap {
   }
 
   private renderUI(): void {
-    // 0. Dedicated Daily Contract Slot
     const dc = this.dailyContract;
     const dailySelected = this.selectedIndex === -1;
     const dailyStars = '★'.repeat(dc.stars) + '☆'.repeat(3 - dc.stars);
@@ -332,7 +331,6 @@ export class TacticalMap {
         });
     }
 
-    // 1. Standard 3 procedural contract cards
     this.contractListEl.innerHTML = '';
     this.contracts.forEach((c, idx) => {
       const card = document.createElement('button');
@@ -358,7 +356,6 @@ export class TacticalMap {
       this.contractListEl.appendChild(card);
     });
 
-    // 2. Selected contract briefing & tire recommendation
     const selected = this.getSelectedContract();
     this.briefingTitleEl.textContent = `${selected.title} • Награда +${selected.rewardCredits.toLocaleString('ru-RU')} ₵`;
     this.briefingDescEl.textContent = selected.description;
@@ -406,22 +403,54 @@ export class TacticalMap {
     });
   }
 
-  private worldToCanvas(coord: number): number {
-    return ((coord - MAP_MIN) / MAP_SPAN) * this.canvas.width;
+  private worldToCanvasX(x: number): number {
+    return ((x - MAP_MIN_X) / MAP_SPAN_X) * this.canvas.width;
+  }
+
+  private worldToCanvasY(z: number): number {
+    return ((z - MAP_MIN_Z) / MAP_SPAN_Z) * this.canvas.height;
+  }
+
+  private worldScale(meters: number): number {
+    return (meters / MAP_SPAN_X) * this.canvas.width;
+  }
+
+  private drawLandRect(
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number,
+    fill: string,
+    stroke: string,
+    lineW = 1.6,
+  ): void {
+    const ctx = this.ctx;
+    const x = this.worldToCanvasX(minX);
+    const y = this.worldToCanvasY(minZ);
+    const w = this.worldToCanvasX(maxX) - x;
+    const h = this.worldToCanvasY(maxZ) - y;
+    ctx.fillStyle = fill;
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lineW;
+    ctx.strokeRect(x, y, w, h);
   }
 
   private drawMap(): void {
     const ctx = this.ctx;
     const w = this.canvas.width;
     const h = this.canvas.height;
+    const pulse = 0.5 + 0.5 * Math.sin(this.animClock * 3.8);
 
-    ctx.fillStyle = '#061121';
+    // 1. Deep Biscayne Bay & Atlantic Ocean water
+    ctx.fillStyle = '#041020';
     ctx.fillRect(0, 0, w, h);
 
-    ctx.strokeStyle = 'rgba(0, 240, 255, 0.08)';
+    // Subtle tactical grid
+    ctx.strokeStyle = 'rgba(0, 240, 255, 0.065)';
     ctx.lineWidth = 1;
-    const step = w / 12;
-    for (let i = 1; i < 12; i++) {
+    const step = w / 14;
+    for (let i = 1; i < 14; i++) {
       ctx.beginPath();
       ctx.moveTo(i * step, 0);
       ctx.lineTo(i * step, h);
@@ -433,145 +462,269 @@ export class TacticalMap {
       ctx.stroke();
     }
 
-    const sandStart = this.worldToCanvas(-340);
-    const sandEnd = this.worldToCanvas(382);
-    ctx.fillStyle = 'rgba(130, 102, 74, 0.28)';
-    ctx.fillRect(sandStart, sandStart, sandEnd - sandStart, sandEnd - sandStart);
-
-    const roadStart = this.worldToCanvas(-340);
-    const roadEnd = this.worldToCanvas(334);
-    ctx.fillStyle = '#0e192d';
-    ctx.fillRect(roadStart, roadStart, roadEnd - roadStart, roadEnd - roadStart);
-
-    ctx.strokeStyle = 'rgba(0, 240, 255, 0.25)';
-    ctx.lineWidth = 8;
-    for (const rc of ROAD_COORDS) {
-      const p = this.worldToCanvas(rc);
+    // 2. Decorative Southern Bay Islands (Key Biscayne / Fisher silhouettes matching reference)
+    for (const isl of WORLD_MAP.decorativeIslands) {
       ctx.beginPath();
-      ctx.moveTo(p, roadStart);
-      ctx.lineTo(p, roadEnd);
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.moveTo(roadStart, p);
-      ctx.lineTo(roadEnd, p);
+      isl.points.forEach(([px, pz], idx) => {
+        const cx = this.worldToCanvasX(px);
+        const cy = this.worldToCanvasY(pz);
+        if (idx === 0) ctx.moveTo(cx, cy);
+        else ctx.lineTo(cx, cy);
+      });
+      ctx.closePath();
+      ctx.fillStyle = '#091a30';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(0, 240, 255, 0.55)';
+      ctx.lineWidth = 1.6;
       ctx.stroke();
     }
 
-    const blockSize = (124 / MAP_SPAN) * w;
-    ctx.fillStyle = '#162540';
-    ctx.strokeStyle = 'rgba(0, 240, 255, 0.16)';
-    ctx.lineWidth = 1.2;
-    for (const bx of BLOCK_CENTERS) {
-      for (const bz of BLOCK_CENTERS) {
-        const cx = this.worldToCanvas(bx) - blockSize / 2;
-        const cy = this.worldToCanvas(bz) - blockSize / 2;
-        ctx.fillRect(cx, cy, blockSize, blockSize);
-        ctx.strokeRect(cx, cy, blockSize, blockSize);
+    // 3. Playable Landmasses with glowing cyan coastal borders
+    const ml = WORLD_MAP.mainlandRect;
+    this.drawLandRect(ml.minX, ml.maxX, ml.minZ, ml.maxZ, '#091a30', 'rgba(0, 240, 255, 0.72)', 2);
+
+    const pi = WORLD_MAP.portIslandRect;
+    this.drawLandRect(pi.minX, pi.maxX, pi.minZ, pi.maxZ, '#0d223c', 'rgba(0, 240, 255, 0.85)', 2);
+
+    const ob = WORLD_MAP.oceanBeachRect;
+    this.drawLandRect(ob.minX, ob.maxX, ob.minZ, ob.maxZ, '#091a30', 'rgba(0, 240, 255, 0.72)', 2);
+
+    const bs = WORLD_MAP.beachSandRect;
+    this.drawLandRect(bs.minX, bs.maxX, bs.minZ, bs.maxZ, 'rgba(130, 102, 74, 0.24)', 'rgba(0, 240, 255, 0.48)', 1.4);
+
+    // 4. City Blocks & Port Yards
+    for (const blk of WORLD_MAP.blocks) {
+      const bx = this.worldToCanvasX(blk.minX);
+      const by = this.worldToCanvasY(blk.minZ);
+      const bw = this.worldToCanvasX(blk.maxX) - bx;
+      const bh = this.worldToCanvasY(blk.maxZ) - by;
+      ctx.fillStyle =
+        blk.district === 'downtown'
+          ? 'rgba(0, 240, 255, 0.14)'
+          : blk.district === 'port_yard'
+            ? 'rgba(57, 255, 136, 0.12)'
+            : 'rgba(18, 42, 72, 0.72)';
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = 'rgba(0, 240, 255, 0.22)';
+      ctx.lineWidth = 0.9;
+      ctx.strokeRect(bx, by, bw, bh);
+    }
+
+    // 5. Road Network, Causeway Bridges & Port Links
+    for (const road of WORLD_MAP.roads) {
+      const isCauseway = road.kind === 'causeway';
+      const isMajor = isCauseway || road.kind === 'arterial' || road.kind === 'beach_drive';
+
+      ctx.strokeStyle = isCauseway
+        ? 'rgba(0, 248, 255, 0.88)'
+        : isMajor
+          ? 'rgba(0, 240, 255, 0.54)'
+          : 'rgba(0, 210, 255, 0.32)';
+      ctx.lineWidth = Math.max(2.5, this.worldScale(road.halfWidth * (isCauseway ? 1.55 : 1.1)));
+      ctx.lineCap = 'butt';
+      ctx.beginPath();
+      if (road.axis === 'x') {
+        const y = this.worldToCanvasY(road.fixedCoord);
+        ctx.moveTo(this.worldToCanvasX(road.minAlong), y);
+        ctx.lineTo(this.worldToCanvasX(road.maxAlong), y);
+      } else {
+        const x = this.worldToCanvasX(road.fixedCoord);
+        ctx.moveTo(x, this.worldToCanvasY(road.minAlong));
+        ctx.lineTo(x, this.worldToCanvasY(road.maxAlong));
+      }
+      ctx.stroke();
+
+      // Causeway glowing inner spine
+      if (isCauseway) {
+        ctx.strokeStyle = 'rgba(205, 252, 255, 0.65)';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
       }
     }
 
-    const selected = this.getSelectedContract();
-    const pulse = 0.5 + 0.5 * Math.sin(this.animClock * 3.8);
-
-    // Patrol sectors for selected contract
-    for (const sector of selected.patrolSectors) {
-      const sx = this.worldToCanvas(sector.x);
-      const sy = this.worldToCanvas(sector.z);
-      const sr = (sector.radius / MAP_SPAN) * w;
-
-      ctx.fillStyle = `rgba(255, 42, 109, ${0.12 + pulse * 0.08})`;
+    // 6. Red Hatched Patrol Sector Polygons (West Mainland Danger Zones)
+    for (const poly of WORLD_MAP.patrolPolygons) {
+      ctx.save();
       ctx.beginPath();
-      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      let sumX = 0;
+      let sumY = 0;
+      poly.points.forEach(([px, pz], idx) => {
+        const cx = this.worldToCanvasX(px);
+        const cy = this.worldToCanvasY(pz);
+        sumX += cx;
+        sumY += cy;
+        if (idx === 0) ctx.moveTo(cx, cy);
+        else ctx.lineTo(cx, cy);
+      });
+      ctx.closePath();
+      ctx.fillStyle = `rgba(255, 42, 109, ${0.14 + pulse * 0.08})`;
       ctx.fill();
 
-      ctx.strokeStyle = `rgba(255, 42, 109, ${0.48 + pulse * 0.28})`;
-      ctx.setLineDash([6, 5]);
-      ctx.lineWidth = 1.6;
+      // Diagonal danger hatch lines clipped inside polygon
+      ctx.save();
+      ctx.clip();
+      ctx.strokeStyle = 'rgba(255, 42, 109, 0.25)';
+      ctx.lineWidth = 1;
+      for (let d = -h; d < w + h; d += 9) {
+        ctx.beginPath();
+        ctx.moveTo(d, 0);
+        ctx.lineTo(d + h * 0.6, h);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      ctx.strokeStyle = `rgba(255, 42, 109, ${0.65 + pulse * 0.25})`;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      // Danger label badge
+      const lx = sumX / poly.points.length;
+      const ly = sumY / poly.points.length;
+      ctx.fillStyle = 'rgba(18, 6, 16, 0.85)';
+      ctx.fillRect(lx - 58, ly - 12, 116, 22);
+      ctx.strokeStyle = 'rgba(255, 42, 109, 0.8)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lx - 58, ly - 12, 116, 22);
+      ctx.font = '800 9.5px system-ui, sans-serif';
+      ctx.fillStyle = '#ff6b98';
+      ctx.textAlign = 'center';
+      ctx.fillText(`⚠ ${poly.label}`, lx, ly + 3);
+      ctx.textAlign = 'left';
+      ctx.restore();
+    }
+
+    // 7. District Watermarks
+    ctx.font = '700 10px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(135, 228, 255, 0.56)';
+    ctx.fillText('ДАУНТАУН', this.worldToCanvasX(-245), this.worldToCanvasY(-270));
+    ctx.fillText('ЗАЛИВ БИСКЕЙН', this.worldToCanvasX(-35), this.worldToCanvasY(-130));
+    ctx.fillText('ПОРТ / ДОКИ', this.worldToCanvasX(42), this.worldToCanvasY(55));
+    ctx.fillText('ОУШЕН-БИЧ', this.worldToCanvasX(352), this.worldToCanvasY(-285));
+
+    const selected = this.getSelectedContract();
+
+    // Contract Patrol Sector rings
+    for (const sector of selected.patrolSectors) {
+      const sx = this.worldToCanvasX(sector.x);
+      const sy = this.worldToCanvasY(sector.z);
+      const sr = this.worldScale(sector.radius);
+      ctx.strokeStyle = `rgba(255, 42, 109, ${0.42 + pulse * 0.25})`;
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
       ctx.stroke();
       ctx.setLineDash([]);
     }
 
-    // Route lines
-    const spX = this.worldToCanvas(selected.spawnPoint.x);
-    const spY = this.worldToCanvas(selected.spawnPoint.z);
-    const tgX = this.worldToCanvas(selected.targetZone.x);
-    const tgY = this.worldToCanvas(selected.targetZone.z);
-    const exX = this.worldToCanvas(selected.extractionZone.x);
-    const exY = this.worldToCanvas(selected.extractionZone.z);
+    // 8. Route Path
+    const spX = this.worldToCanvasX(selected.spawnPoint.x);
+    const spY = this.worldToCanvasY(selected.spawnPoint.z);
+    const tgX = this.worldToCanvasX(selected.targetZone.x);
+    const tgY = this.worldToCanvasY(selected.targetZone.z);
+    const exX = this.worldToCanvasX(selected.extractionZone.x);
+    const exY = this.worldToCanvasY(selected.extractionZone.z);
 
-    ctx.strokeStyle = selected.isDaily ? 'rgba(255, 190, 74, 0.85)' : 'rgba(0, 240, 255, 0.72)';
-    ctx.lineWidth = 2.4;
-    ctx.setLineDash([8, 6]);
+    ctx.strokeStyle = selected.isDaily ? 'rgba(255, 190, 74, 0.85)' : 'rgba(0, 240, 255, 0.78)';
+    ctx.lineWidth = 2.2;
+    ctx.setLineDash([7, 5]);
     ctx.beginPath();
     ctx.moveTo(spX, spY);
     ctx.lineTo(tgX, tgY);
     ctx.stroke();
 
-    ctx.strokeStyle = 'rgba(57, 255, 136, 0.78)';
+    ctx.strokeStyle = 'rgba(57, 255, 136, 0.82)';
     ctx.beginPath();
     ctx.moveTo(tgX, tgY);
     ctx.lineTo(exX, exY);
     ctx.stroke();
     ctx.setLineDash([]);
 
+    // Start marker
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(spX, spY, 6, 0, Math.PI * 2);
+    ctx.arc(spX, spY, 5.5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.font = '700 12px system-ui, sans-serif';
+    ctx.font = '700 11px system-ui, sans-serif';
     ctx.fillStyle = '#d4e8ff';
-    ctx.fillText('СТАРТ', spX + 10, spY + 4);
+    ctx.fillText('СТАРТ', spX + 9, spY + 4);
 
+    // Emerald Extraction Zone
     ctx.strokeStyle = '#39ff88';
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 2.4;
     ctx.beginPath();
-    ctx.arc(exX, exY, 13 + pulse * 4, 0, Math.PI * 2);
+    ctx.arc(exX, exY, 12 + pulse * 4, 0, Math.PI * 2);
     ctx.stroke();
     ctx.fillStyle = '#39ff88';
     ctx.beginPath();
-    ctx.arc(exX, exY, 6.5, 0, Math.PI * 2);
+    ctx.arc(exX, exY, 6, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillText('ЭВАКУАЦИЯ', exX - 34, exY - 18);
+    ctx.font = '800 11px system-ui, sans-serif';
+    ctx.fillText('ЭВАКУАЦИЯ', exX + 12, exY + 4);
 
-    // Draw all selectable target markers (Daily + 3 standard)
-    const drawNode = (c: TacticalContract, isSelected: boolean) => {
-      const tx = this.worldToCanvas(c.targetZone.x);
-      const ty = this.worldToCanvas(c.targetZone.z);
-      const col = c.isDaily ? '#ffbe4a' : '#00f0ff';
+    // 9. Selectable Contract Target Markers (Magenta Concentric Crosshair for selected!)
+    const drawTargetNode = (c: TacticalContract, isSelected: boolean) => {
+      const tx = this.worldToCanvasX(c.targetZone.x);
+      const ty = this.worldToCanvasY(c.targetZone.z);
+      const col = isSelected ? '#e83cff' : c.isDaily ? 'rgba(255, 190, 74, 0.72)' : 'rgba(232, 60, 255, 0.45)';
 
       if (isSelected) {
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 2.8;
+        const outerR = 16 + pulse * 4;
+        ctx.fillStyle = 'rgba(232, 60, 255, 0.16)';
         ctx.beginPath();
-        ctx.arc(tx, ty, 15 + pulse * 5, 0, Math.PI * 2);
+        ctx.arc(tx, ty, outerR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = '#e83cff';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(tx, ty, outerR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(tx, ty, 9, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Crosshair ticks
+        ctx.beginPath();
+        ctx.moveTo(tx - outerR - 4, ty);
+        ctx.lineTo(tx + outerR + 4, ty);
+        ctx.moveTo(tx, ty - outerR - 4);
+        ctx.lineTo(tx, ty + outerR + 4);
         ctx.stroke();
       }
 
-      ctx.fillStyle = isSelected ? col : c.isDaily ? 'rgba(255, 190, 74, 0.65)' : 'rgba(0, 240, 255, 0.42)';
+      ctx.fillStyle = col;
       ctx.beginPath();
-      ctx.arc(tx, ty, isSelected ? 8.5 : 6, 0, Math.PI * 2);
+      ctx.arc(tx, ty, isSelected ? 4.8 : 5.5, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.font = isSelected ? '700 12px system-ui, sans-serif' : '600 11px system-ui, sans-serif';
-      ctx.fillStyle = isSelected ? col : 'rgba(200, 232, 255, 0.72)';
-      const tag = c.isDaily ? `ДЕНЬ • ${c.district}` : `${'★'.repeat(c.stars)} ${c.district}`;
-      ctx.fillText(tag, tx + 12, ty + 4);
+      ctx.font = isSelected ? '800 11px system-ui, sans-serif' : '600 10.5px system-ui, sans-serif';
+      ctx.fillStyle = isSelected ? '#ff9aff' : 'rgba(200, 232, 255, 0.72)';
+      const tag = isSelected
+        ? `ЗОНА ЦЕЛИ • ${c.district}`
+        : c.isDaily
+          ? `ДЕНЬ • ${c.district}`
+          : `${'★'.repeat(c.stars)} ${c.district}`;
+      ctx.fillText(tag, tx + 16, ty - 8);
     };
 
-    this.contracts.forEach((c, idx) => drawNode(c, idx === this.selectedIndex));
-    drawNode(this.dailyContract, this.selectedIndex === -1);
+    this.contracts.forEach((c, idx) => drawTargetNode(c, idx === this.selectedIndex));
+    drawTargetNode(this.dailyContract, this.selectedIndex === -1);
 
-    // Subtle radar sweep beam
+    // 10. Subtle Radar Sweep & Telemetry Stamp
     const sweepAngle = (this.animClock * 0.55) % (Math.PI * 2);
     const cx = w * 0.5;
     const cy = h * 0.5;
-    ctx.strokeStyle = 'rgba(0, 240, 255, 0.14)';
+    ctx.strokeStyle = 'rgba(0, 240, 255, 0.12)';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(cx, cy);
-    ctx.lineTo(cx + Math.cos(sweepAngle) * w * 0.7, cy + Math.sin(sweepAngle) * h * 0.7);
+    ctx.lineTo(cx + Math.cos(sweepAngle) * w * 0.72, cy + Math.sin(sweepAngle) * h * 0.72);
     ctx.stroke();
+
+    ctx.font = '700 10px ui-monospace, monospace';
+    ctx.fillStyle = 'rgba(57, 255, 136, 0.78)';
+    ctx.fillText('СИСТЕМА: ОНЛАЙН • GPS: ДАННЫЕ', 14, h - 12);
   }
 
   public dispose(): void {
